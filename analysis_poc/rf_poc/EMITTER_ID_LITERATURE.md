@@ -1,0 +1,73 @@
+# RF emitter identification for FRS handheld FM: literature and feasibility
+
+## Bottom line
+
+There is a credible research path to *group transmissions by radio unit* from raw IQ, especially by retaining the key-up transient and testing stable, physically interpretable features. For this use case, RF evidence and anonymous voice embeddings should be treated as two supporting signals for an opaque, likely-stable operator cluster—not as two competing identity namespaces. The system must not assign real names or assume the signals are infallible: a shared/swapped radio, unusual audio, or RF domain shift should lower confidence or produce an unresolved event, not force a match. The literature does not establish reliable identification for FRS handhelds specifically. Published accuracy figures from Wi-Fi, LoRa, USRPs, or other radios should not be treated as expected FRS performance. The most important risks are domain shift (radio/channel/receiver/session), short or missed key-up events, and confusing radio signatures with speaker/audio content or receive-chain artifacts.
+
+For this project, start with a controlled data collection and a small feature baseline, not an FPGA neural network. Keep short raw-IQ event windows around key-up and key-off; compute simple features and evaluate them on held-out sessions on the ARM/desktop. FPGA assistance should initially be limited to reliable triggering, window capture, and optional downsampling/feature accumulation. Only consider PL inference after actual FRS data demonstrates a useful classifier and profiling shows the ARM cannot keep up.
+
+## What the literature says, and how it transfers
+
+### Key-up/key-off transients
+
+Key-up/key-down transients are candidate features for push-to-talk radios; their visibility and repeatability depend on the transmitter, receiver filtering/gain, timing, and propagation. An instantaneous-frequency feature from a power-on transient distinguished six same-model 900-MHz radio modules at over 95% in a high-SNR experiment; the authors also found graceful degradation with added noise. But this was a wired/controlled setup, used a different radio/modulation system, and explicitly lists temperature, Doppler, multipath, fading, and battery condition as unresolved influences. Earlier work also warns that transient methods depend on precise, repeatable boundary detection and can require high sample rates. At the project's assumed 6.4-MS/s complex-IQ input, sample spacing is about 156 ns, which is a useful capture rate for exploring short events, but the complete receiver filtering/gain path still determines what transient survives to the samples.
+
+**FRS implication:** preserve pre-trigger IQ and key-up, not only squelched/demodulated audio. Trigger early from energy/power and retain a ring buffer so channelizer/filter/threshold latency does not cut off the first edge. Keep key-off too. A radio may have little distinctive transient, and packet/event alignment errors can make a model learn alignment artifacts instead of transmitter traits.
+
+### Carrier-frequency offset and oscillator stability
+
+Frequency offset is cheap to estimate from phase progression, but the observation includes both transmitter and receiver local-oscillator error, plus channel/motion and (for FM) the instantaneous modulation. Narrowband-RFF work models oscillator, I/Q, and PA effects and discusses temperature-related oscillator variation; related CFO mobility findings are largely from OFDM systems, while narrowband temperature findings include LoRa/device or simulation contexts—not direct analog-FM validation. Thus CFO can be a useful *within a calibrated receiver/session* feature, not a trustworthy radio ID by itself. Blindly removing CFO can also erase some transmitter-specific information, so retain both the raw estimate and calibrated/residual estimate during research.
+
+For analog FM, average carrier offset should be estimated from a suitably long steady interval and robustly separated from speech deviation. If a radio continuously transmits a CTCSS tone, tone frequency/deviation can provide an auxiliary measurement, but CTCSS code/tone is configurable and shared—not a unique serial number. A hobbyist field report observed clusters in CTCSS frequency/power from handheld transmissions; it is useful as a hypothesis to test, not peer-reviewed FRS validation.
+
+### Modulation and analog-front-end imperfections
+
+RF fingerprinting studies commonly consider oscillator phase/frequency error, turn-on phase/ramp, amplitude/phase imbalance, DC offset, second-order cyclostationary statistics, and PA nonlinearity. The feature actually visible depends on transmitter architecture. A conventional analog FM handheld may not have the same quadrature I/Q modulator impairment model as a Wi-Fi/SDR transmitter; its receiver-side I/Q imbalance is introduced by the SDR and can be shared across every transmitter. Do not label a raw I/Q power ratio as a transmitter fingerprint without receiver calibration.
+
+The constant-envelope nature of FM also makes generic PA-amplitude fingerprints less directly transferable than for amplitude-varying QAM/OFDM. PA AM/PM distortion, deviation distortion, turn-on behavior, and spectral regrowth may still carry information, but apparent amplitude/regrowth also varies with distance, antenna orientation, battery, receive gain, and AGC. Measuring those needs controlled received power and enough bandwidth around the occupied channel; a narrow channel filter may remove the evidence.
+
+### Cyclostationary and learned methods
+
+Cyclostationary features can expose repeated modulation structure, but a feature that detects modulation or a periodic tone is not automatically an emitter-unique feature. In voice FM, speech varies from call to call. CTCSS (when enabled) is a possible repeatable auxiliary signal; its nominal code is a group setting, while tiny frequency/deviation offsets would need repeat-session measurement to determine whether they persist per radio.
+
+Learned models can combine weak temporal and spectral cues. A small LSTM paper reports strong identification on six identical USRP transmitters using a 925-MHz single-carrier QPSK test waveform, a cabled receiver, and thousands of repeated packets per device. This demonstrates that learned RF features are possible, not that the result transfers to FRS. Conversely, a multi-channel study with eight IEEE 802.15.4 devices found that a model trained on one channel could fall from excellent to near-random performance on other channels; training on a carefully selected four-channel subset improved cross-channel performance substantially. For FRS's 22 channel numbers spanning two frequency ranges, channel must be treated as an explicit experimental factor; per-channel train/test leakage would overstate performance.
+
+### Receiver, propagation, and session robustness
+
+The received waveform is the transmitter signal after propagation and receiver effects. Receiver I/Q imbalance, DC offset, and gain behavior are receiver-chain-specific and may vary with channel, gain, and configuration. WiSig, a primary large-scale Wi-Fi dataset, contains 10 million packets from 174 commodity transmitters and 41 receivers across four capture days; its paper reports that changing receivers or capture days can significantly degrade a trained classifier. This is a reminder that random packet-level train/test splits from one setup mainly test repeatability in that setup. A useful FRS test must deliberately hold out days/sessions, channels, receive levels/locations, and eventually the receiver/front-end configuration. Estimate and log receiver gain/AGC, center frequency, sample rate, distance/environment, and radio temperature/battery where feasible.
+
+## Data and evaluation plan
+
+There is no close public benchmark in the reviewed sources for labeled raw-IQ FRS handheld NBFM key-up events. Existing work in this repository likewise identifies synthetic IQ as a pipeline fixture, not evidence of emitter separation. A first useful local dataset should therefore be a small, consented set of actual radios with:
+
+- Multiple individual radio units, including same-model units; pseudonymous labels and a separately stored identity mapping.
+- Repeated PTT events per unit across distinct sessions/days, channels, received-power levels, and indoor/outdoor or distance conditions. Keep radio model/lot and unit labels distinct.
+- Raw IQ with pre-trigger noise, complete key-up, steady transmission, and key-off; record exact sample rate/center frequency/dtype and key-up sample index. Save aligned demodulated audio as a separate view so speech/audio effects can be studied, not mistaken for RF identity.
+- Radio swaps with the same speaker and repeated speakers with the same radio; use controlled, varied audio (including silence/tone where appropriate) to measure content confounding. For tests, use a shielded or properly attenuated setup and comply with applicable radio operating rules.
+- Evaluation splits by session/day, not randomly by adjacent windows from one recording. Report confusion matrix, per-radio precision/recall, calibration/unknown-reject rate, and performance separately by channel, SNR/RSSI, receiver, and session. Include a “new radio” rejection test; closed-set top-1 accuracy alone hides false matches.
+
+Because the number of devices likely matters more than a huge number of nearly identical clips, begin with a pilot across perhaps 8–12 radios and several genuinely separate sessions, then expand only if the train/held-out-session gap is acceptable. This is a proposed pilot size, not a literature-established minimum. The primary collection should have each consenting participant use their usual radio repeatedly so voice and RF cues can support one pseudonymous operator cluster. A small, optional radio-swap subset is still useful as a robustness check, but radio swapping is not assumed to be common in the target use case. Keep recordings and any participant-to-pseudonym mapping local; do not place private IQ/audio in Git or public CI.
+
+## Zynq-7020 implementation implications
+
+AMD's XC7Z020 overview lists 53,200 LUTs, 106,400 flip-flops, 140 36-Kb block RAMs, and 220 DSP slices, plus a dual-core Cortex-A9 processing system and high-performance PS/PL AXI paths. These are device totals, not free resources: the current FRS DSP, AD9363 interface, DMA, memory buffering, clocks, and timing closure consume some portion, and the final Vivado report is authoritative.
+
+Reasonable division of work (the product should fuse evidence into one anonymous cluster with an explicit confidence/unknown state):
+
+1. **PL first:** share the existing channel detector; preserve a programmable pre-trigger ring buffer and capture a bounded raw-IQ window per event; timestamp/label channel and overflow; optionally compute cheap accumulations (power envelope, phase-difference histogram/mean/variance) after enough samples are retained to keep an auditable raw reference. At the current wideband input rate this likely requires a PL trigger/ring-buffer path with DDR/DMA or a carefully bounded memory design; BRAM alone should not be assumed to hold the desired history.
+2. **PS next:** estimate CFO/residual CFO, transient shape, FM deviation/CTCSS descriptors, normalize/calibrate, and run a small classical classifier (e.g., regularized linear model, nearest-centroid, or compact SVM) on event features. Pair this with anonymous voice embeddings on demodulated audio; combine calibrated likelihoods or similarity evidence with a conservative unknown/review option. Benchmark latency and CPU use on the actual ARM/Linux image.
+3. **Only if evidence warrants it:** try a compact quantized CNN on downsampled event IQ. Do not stream/train a large raw-IQ model in the PL as the first implementation; the classification is event-driven, and collecting/validating representative data is the hard part, not multiplying at the sample clock. Check resource/timing/power from Vivado and actual board measurements before accepting it.
+
+This staged approach fits the project's current 6.4-MS/s complex input / 100-MHz processing-clock contract while avoiding an unvalidated assumption that every RF impairment can be extracted after the current channel filters. If transient information is lost in the present channelizer/decimator, add a narrow, separately tapped pre-decimation event-capture path rather than changing the main audio path prematurely.
+
+## Sources (primary research and device documentation)
+
+1. S. Sandoval, M. Bredin, P. L. De Leon, S. Terrazas, [“Fingerprinting Radio Frequency Devices Using the Instantaneous Frequency” (MWSCAS 2020)](https://phillip-deleon.com/wp-content/uploads/Research/Publications/MWSCAS_2020.pdf) — power-on instantaneous-frequency experiment, setup, limitations.
+2. I. O. Kennedy et al., [“Radio Transmitter Fingerprinting: A Steady State Frequency Domain Approach”](https://www.tara.tcd.ie/tara8/server/api/core/bitstreams/544eb02c-e4aa-4735-9b66-30396fe6b025/content) — transient-vs-steady-state discussion and controlled same-model transmitter results.
+3. J. Zhang et al., [“Radio Frequency Fingerprint Identification for Narrowband Systems, Modelling and Classification,” IEEE TIFS 16 (2021)](https://doi.org/10.1109/TIFS.2021.3088008) — oscillator drift, receiver I/Q imbalance, PA nonlinearity, narrowband modeling and experimental/simulation limits.
+4. J. A. Gutierrez del Arroyo, B. J. Borghetti, M. A. Temple, [“Considerations for Radio Frequency Fingerprinting across Multiple Frequency Channels,” Sensors 22(6), 2111 (2022)](https://doi.org/10.3390/s22062111) — multi-channel dataset and generalization results.
+5. S. Hanna, S. Karunaratne, D. Cabric, [“WiSig: A Large-Scale WiFi Signal Dataset for Receiver and Channel Agnostic RF Fingerprinting,” IEEE Access 10 (2022)](https://doi.org/10.1109/ACCESS.2022.3154790) — 174 transmitters, 41 receivers, four collection dates, distribution-shift findings.
+6. Q. Wu et al., [“Deep learning based RF fingerprinting for device identification and wireless security,” Electronics Letters 54(24) (2018)](https://doi.org/10.1049/el.2018.6404) — LSTM, experimentally collected identical USRP radios, controlled QPSK/cabled test conditions.
+7. [AMD Zynq-7000 SoC Data Sheet: Overview (DS190)](https://docs.amd.com/api/khub/documents/juMnxca71Tf2gfjmNyjM8A/content) — XC7Z020 PL totals and PS/PL interface capabilities.
+
+An informal handheld-FM CTCSS clustering investigation is described by [Oona Räisänen](https://www.windytan.com/2016/10/ctcss-fingerprinting-method-for.html). It is included only as a practical hypothesis generator, not as peer-reviewed validation or an FRS accuracy claim.
