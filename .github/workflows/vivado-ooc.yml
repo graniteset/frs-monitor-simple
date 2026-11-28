@@ -4,6 +4,11 @@ on:
   # Deliberately manual only. Never run fork PR or routine push code on the
   # licensed self-hosted desktop. Choose a reviewed repo branch in the UI.
   workflow_dispatch:
+    inputs:
+      confirm_sha:
+        description: Type the full commit SHA shown for the selected protected branch.
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -23,6 +28,31 @@ jobs:
       VIVADO_BIN: /opt/Xilinx/2026.1/Vivado/bin/vivado
       FRS_OOC_OUT: ${{ github.workspace }}/work/frs_vivado_ci_${{ github.run_id }}
     steps:
+      - name: Verify protected branch and explicitly selected commit
+        shell: bash
+        env:
+          CONFIRM_SHA: ${{ inputs.confirm_sha }}
+          REF_PROTECTED: ${{ github.ref_protected }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_TYPE" == "branch" ]] || {
+            echo "Vivado OOC is restricted to an explicitly selected branch." >&2
+            exit 1
+          }
+          [[ "$REF_PROTECTED" == "true" ]] || {
+            echo "Vivado OOC requires a repository-protected branch." >&2
+            exit 1
+          }
+          [[ "$CONFIRM_SHA" =~ ^[0-9a-fA-F]{40}$ ]] || {
+            echo "confirm_sha must be a full 40-character commit SHA." >&2
+            exit 1
+          }
+          [[ "${CONFIRM_SHA,,}" == "${GITHUB_SHA,,}" ]] || {
+            echo "Typed SHA does not match the selected workflow_dispatch commit." >&2
+            exit 1
+          }
+          echo "Reviewed protected ref: $GITHUB_REF at $GITHUB_SHA"
+
       - uses: actions/checkout@v4
         with:
           # Use the exact commit selected in the Run workflow branch picker.

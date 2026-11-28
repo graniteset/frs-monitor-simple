@@ -12,14 +12,15 @@ import (
 )
 
 const (
-	defaultAudioRate  = 12500
-	defaultSampleRate = 8000000
-	defaultCenterHz   = 465125000
-	defaultFFTBins    = 4096
-	maxFrames         = 12000
-	maxAudioChunks    = 400
-	maxHistoryRows    = 1600
-	maxChannelChunks  = 32000 // Approximately 29 s across 22 channels at 20 ms/chunk.
+	defaultAudioRate       = 12500
+	defaultSampleRate      = 8000000
+	defaultCenterHz        = 465125000
+	defaultFFTBins         = 4096
+	maxFrames              = 12000
+	maxAudioChunks         = 400
+	maxHistoryRows         = 1600
+	maxChannelChunks       = 32000 // Approximately 29 s across 22 channels at 20 ms/chunk.
+	maxConversationRecords = 16000
 )
 
 // Source is the seam between the HTTP/dashboard layer and each receiver.
@@ -58,12 +59,15 @@ type ChannelChunk struct {
 }
 
 type Record struct {
-	ID        int64    `json:"id"`
-	Channel   int      `json:"channel"`
-	Frequency int64    `json:"frequency"`
-	Start     float64  `json:"start"`
-	End       *float64 `json:"end"`
-	Path      string   `json:"path,omitempty"`
+	ID              int64    `json:"id"`
+	Channel         int      `json:"channel"`
+	Frequency       int64    `json:"frequency"`
+	Start           float64  `json:"start"`
+	End             *float64 `json:"end"`
+	Path            string   `json:"path,omitempty"`
+	AudioAvailable  bool     `json:"-"`
+	audioWAVBacked  bool
+	audioWasEvicted bool
 }
 
 type Timeline struct {
@@ -74,15 +78,16 @@ type Timeline struct {
 }
 
 type Snapshot struct {
-	CenterHz     int64
-	SampleRate   int
-	AudioRate    int
-	Archived     bool
-	SessionLabel string
-	Frames       []Frame
-	Records      []Record
-	Audio        []Chunk
-	Timeline     Timeline
+	CenterHz             int64
+	SampleRate           int
+	AudioRate            int
+	Archived             bool
+	AlignmentApproximate bool
+	SessionLabel         string
+	Frames               []Frame
+	Records              []Record
+	Audio                []Chunk
+	Timeline             Timeline
 }
 
 type Fixture struct {
@@ -105,11 +110,15 @@ type Hub struct {
 	centerHz              int64
 	sampleRate, audioRate int
 	archived              bool
+	alignmentApproximate  bool
 	sessionLabel          string
 	frames                []Frame
+	frameHead             int // Oldest row when frames has reached maxFrames.
 	records               []Record
 	audio                 []Chunk
-	channelAudio          []ChannelChunk
+	channelAudio          [22][]ChannelChunk
+	channelAudioHead      [22]int
+	channelAudioCount     int
 	squelch               float64
 	closed                bool
 	started               time.Time
@@ -171,20 +180,48 @@ func (h *Hub) AddFrame(frame Frame) error {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.frames = append(h.frames, cloneFrame(frame))
-	if len(h.frames) > maxFrames {
-		h.frames = append([]Frame(nil), h.frames[len(h.frames)-maxFrames:]...)
+	copy := cloneFrame(frame)
+	if len(h.frames) < maxFrames {
+		h.frames = append(h.frames, copy)
+	} else {
+		// Once full, overwrite the oldest slot in-place instead of allocating
+		// and copying 12,000 Frame headers on every 50 ms FFT update.
+		h.frames[h.frameHead] = copy
+		h.frameHead = (h.frameHead + 1) % maxFrames
 	}
 	return nil
+}
+
+// frameAtLocked returns a frame by chronological offset. The caller must hold
+// h.mu for reading or writing. Before the ring fills, frameHead remains zero.
+func (h *Hub) frameAtLocked(offset int) Frame {
+	return h.frames[(h.frameHead+offset)%len(h.frames)]
 }
 func (h *Hub) AddRecord(r Record) error {
 	if r.ID < 0 || r.Channel < 1 || r.Channel > 22 || !finite(r.Start) || (r.End != nil && (!finite(*r.End) || *r.End < r.Start)) {
 		return errors.New("invalid conversation record")
 	}
+	// A path alone does not make a recording playable. Validate fixture/WAV
+	// references once when the record enters the store; retained live PCM is
+	// tracked separately and can later be invalidated by ring eviction.
+	if r.Path != "" {
+		r.audioWAVBacked = validWAVPath(r.Path)
+		r.AudioAvailable = r.audioWAVBacked
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.records = append(h.records, r)
-	sort.SliceStable(h.records, func(i, j int) bool { return h.records[i].Start < h.records[j].Start })
+	if !r.AudioAvailable && h.recordHasRetainedAudioLocked(r) {
+		r.AudioAvailable = true
+	}
+	if n := len(h.records); n > 0 && h.records[n-1].Start > r.Start {
+		h.records = append(h.records, r)
+		sort.SliceStable(h.records, func(i, j int) bool { return h.records[i].Start < h.records[j].Start })
+	} else {
+		h.records = append(h.records, r)
+	}
+	if len(h.records) > maxConversationRecords {
+		h.records = append([]Record(nil), h.records[len(h.records)-maxConversationRecords:]...)
+	}
 	return nil
 }
 func (h *Hub) EndRecord(id int64, end float64) {
@@ -216,27 +253,120 @@ func (h *Hub) AddAudio(c Chunk) error {
 }
 
 func (h *Hub) AddChannelAudio(c ChannelChunk) error {
-	if c.Seq < 1 || c.Channel < 1 || c.Channel > 22 || !finite(c.Start) || len(c.PCM) == 0 || len(c.PCM)%2 != 0 {
+	if c.Seq < 1 || c.Channel < 1 || c.Channel > 22 || !finite(c.Start) || len(c.PCM) == 0 || len(c.PCM)%2 != 0 || len(c.PCM) > frsDMASamplesPerChunk*2 {
 		return errors.New("invalid channel PCM chunk")
 	}
 	h.mu.Lock()
-	h.channelAudio = append(h.channelAudio, ChannelChunk{Seq: c.Seq, Channel: c.Channel, Start: c.Start, PCM: append([]byte(nil), c.PCM...)})
-	if len(h.channelAudio) > maxChannelChunks {
-		h.channelAudio = append([]ChannelChunk(nil), h.channelAudio[len(h.channelAudio)-maxChannelChunks:]...)
+	channel := c.Channel - 1
+	bucket := h.channelAudio[channel]
+	head := h.channelAudioHead[channel]
+	if len(bucket) > head {
+		last := bucket[len(bucket)-1]
+		lastEnd := last.Start + float64(len(last.PCM)/2)/float64(h.audioRate)
+		if c.Start < lastEnd {
+			h.mu.Unlock()
+			return errors.New("channel PCM chunks must be chronological and non-overlapping")
+		}
+	}
+	h.channelAudio[channel] = append(bucket, ChannelChunk{Seq: c.Seq, Channel: c.Channel, Start: c.Start, PCM: append([]byte(nil), c.PCM...)})
+	h.channelAudioCount++
+	h.markRecordsAudioAvailableLocked(c)
+	for h.channelAudioCount > maxChannelChunks {
+		oldestChannel, oldestTime := -1, math.Inf(1)
+		for n := range h.channelAudio {
+			if h.channelAudioHead[n] >= len(h.channelAudio[n]) {
+				continue
+			}
+			if start := h.channelAudio[n][h.channelAudioHead[n]].Start; start < oldestTime {
+				oldestChannel, oldestTime = n, start
+			}
+		}
+		if oldestChannel < 0 {
+			break
+		}
+		chunks := h.channelAudio[oldestChannel]
+		head := h.channelAudioHead[oldestChannel]
+		h.markRecordsAudioEvictedLocked(chunks[head])
+		chunks[head] = ChannelChunk{} // Release the expired PCM allocation.
+		head++
+		h.channelAudioHead[oldestChannel] = head
+		h.channelAudioCount--
+		if head == len(chunks) {
+			h.channelAudio[oldestChannel] = nil
+			h.channelAudioHead[oldestChannel] = 0
+		} else if head > 1024 && head*2 >= len(chunks) {
+			chunks = append([]ChannelChunk(nil), chunks[head:]...)
+			h.channelAudio[oldestChannel] = chunks
+			h.channelAudioHead[oldestChannel] = 0
+		}
 	}
 	h.cond.Broadcast()
 	h.mu.Unlock()
 	return nil
 }
 
+func channelChunkEnd(c ChannelChunk, rate int) float64 {
+	return c.Start + float64(len(c.PCM)/2)/float64(rate)
+}
+
+func recordsOverlapAudio(r Record, start, end float64) bool {
+	return r.Start < end && (r.End == nil || *r.End > start)
+}
+
+func (h *Hub) recordHasRetainedAudioLocked(r Record) bool {
+	chunks := h.channelAudio[r.Channel-1]
+	for n := h.channelAudioHead[r.Channel-1]; n < len(chunks); n++ {
+		c := chunks[n]
+		if recordsOverlapAudio(r, c.Start, channelChunkEnd(c, h.audioRate)) {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *Hub) markRecordsAudioAvailableLocked(c ChannelChunk) {
+	end := channelChunkEnd(c, h.audioRate)
+	for n := range h.records {
+		r := &h.records[n]
+		if r.Channel == c.Channel && !r.audioWasEvicted && recordsOverlapAudio(*r, c.Start, end) {
+			r.AudioAvailable = true
+		}
+	}
+}
+
+func (h *Hub) markRecordsAudioEvictedLocked(c ChannelChunk) {
+	end := channelChunkEnd(c, h.audioRate)
+	for n := range h.records {
+		r := &h.records[n]
+		if r.Channel == c.Channel && !r.audioWAVBacked && recordsOverlapAudio(*r, c.Start, end) {
+			r.audioWasEvicted = true
+			r.AudioAvailable = false
+		}
+	}
+}
+
 // ChannelAudioBetween returns retained channel chunks overlapping [start,end).
 func (h *Hub) ChannelAudioBetween(channel int, start, end float64) []ChannelChunk {
+	if channel < 1 || channel > len(h.channelAudio) || !finite(start) || !finite(end) || end <= start {
+		return nil
+	}
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	out := make([]ChannelChunk, 0)
-	for _, c := range h.channelAudio {
+	index := channel - 1
+	chunks := h.channelAudio[index]
+	head := h.channelAudioHead[index]
+	chunks = chunks[head:]
+	first := sort.Search(len(chunks), func(n int) bool {
+		c := chunks[n]
 		chunkEnd := c.Start + float64(len(c.PCM)/2)/float64(h.audioRate)
-		if c.Channel == channel && c.Start < end && chunkEnd > start {
+		return chunkEnd > start
+	})
+	out := make([]ChannelChunk, 0)
+	for _, c := range chunks[first:] {
+		if c.Start >= end {
+			break
+		}
+		if c.Start < end {
 			out = append(out, ChannelChunk{Seq: c.Seq, Channel: c.Channel, Start: c.Start, PCM: append([]byte(nil), c.PCM...)})
 		}
 	}
@@ -256,8 +386,8 @@ func (h *Hub) Snapshot() Snapshot {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	frames := make([]Frame, len(h.frames))
-	for i, v := range h.frames {
-		frames[i] = cloneFrame(v)
+	for i := range frames {
+		frames[i] = cloneFrame(h.frameAtLocked(i))
 	}
 	records := make([]Record, len(h.records))
 	copy(records, h.records)
@@ -266,7 +396,7 @@ func (h *Hub) Snapshot() Snapshot {
 		audio[i] = Chunk{Seq: v.Seq, PCM: append([]byte(nil), v.PCM...)}
 	}
 	start, end := h.timelineBoundsLocked()
-	return Snapshot{CenterHz: h.centerHz, SampleRate: h.sampleRate, AudioRate: h.audioRate, Archived: h.archived, SessionLabel: h.sessionLabel,
+	return Snapshot{CenterHz: h.centerHz, SampleRate: h.sampleRate, AudioRate: h.audioRate, Archived: h.archived, AlignmentApproximate: h.alignmentApproximate, SessionLabel: h.sessionLabel,
 		Frames: frames, Records: records, Audio: audio, Timeline: Timeline{Start: start, End: end, Live: !h.archived, CanLiveAudio: !h.archived}}
 }
 
@@ -275,7 +405,7 @@ func (h *Hub) Summary() Snapshot {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	start, end := h.timelineBoundsLocked()
-	return Snapshot{CenterHz: h.centerHz, SampleRate: h.sampleRate, AudioRate: h.audioRate, SessionLabel: h.sessionLabel,
+	return Snapshot{CenterHz: h.centerHz, SampleRate: h.sampleRate, AudioRate: h.audioRate, AlignmentApproximate: h.alignmentApproximate, SessionLabel: h.sessionLabel,
 		Archived: h.archived, Timeline: Timeline{Start: start, End: end, Live: !h.archived, CanLiveAudio: !h.archived}}
 }
 
@@ -283,7 +413,8 @@ func (h *Hub) Updates(after int64, since float64) ([]Frame, []Record, Timeline) 
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	selected := make([]Frame, 0, 800)
-	for _, f := range h.frames {
+	for i := range h.frames {
+		f := h.frameAtLocked(i)
 		if f.Seq > after {
 			selected = append(selected, f)
 		}
@@ -313,7 +444,8 @@ func (h *Hub) History(before float64, limit int) ([]Frame, []Record, bool, Timel
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	selected := make([]Frame, 0)
-	for _, f := range h.frames {
+	for i := range h.frames {
+		f := h.frameAtLocked(i)
 		if f.Time < before {
 			selected = append(selected, f)
 		}
@@ -395,7 +527,7 @@ func (h *Hub) FindRecord(id int64) (Record, bool) {
 }
 func (h *Hub) timelineBoundsLocked() (float64, float64) {
 	if len(h.frames) > 0 {
-		return h.frames[0].Time, h.frames[len(h.frames)-1].Time
+		return h.frameAtLocked(0).Time, h.frameAtLocked(len(h.frames) - 1).Time
 	}
 	t := float64(h.started.UnixNano()) / 1e9
 	return t, t
@@ -468,7 +600,7 @@ func (h *Hub) syntheticFrame(now time.Time) {
 	seq := int64(1)
 	h.mu.RLock()
 	if n := len(h.frames); n > 0 {
-		seq = h.frames[n-1].Seq + 1
+		seq = h.frameAtLocked(n-1).Seq + 1
 	}
 	h.mu.RUnlock()
 	row := make([]byte, defaultFFTBins)

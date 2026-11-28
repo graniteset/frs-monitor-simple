@@ -1,0 +1,33 @@
+From 462a8e08e0e6287e5ce13187257edbf24213ed03 Mon Sep 17 00:00:00 2001
+From: David Chen <david.chen@nutanix.com>
+Date: Thu, 9 Feb 2023 17:48:28 -0800
+Subject: [PATCH] mm/page_alloc: Fix page corruption caused by racy check in
+ __free_pages
+
+Backport of upstream commit 462a8e08e0e6287e5ce13187257edbf24213ed03,
+included in Linux 5.15.94. Capture PageHead before put_page_testzero() can
+drop the final reference and allow another CPU to recycle the page.
+
+This is a plausible preventive fix for the observed generic allocator
+corruption, not proof that this race caused the board's Oops.
+---
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+index 0745aedebb37..3bb3484563ed 100644
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -5449,9 +5449,12 @@ unsigned long get_zeroed_page(gfp_t gfp_mask)
+  */
+ void __free_pages(struct page *page, unsigned int order)
+ {
++	/* get PageHead before we drop reference */
++	int head = PageHead(page);
++
+ 	if (put_page_testzero(page))
+ 		free_the_page(page, order);
+-	else if (!PageHead(page))
++	else if (!head)
+ 		while (order-- > 0)
+ 			free_the_page(page + (1 << order), order);
+ }
+-- 
+2.39.2

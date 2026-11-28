@@ -17,6 +17,8 @@ if {![string match "${work_root}/*" $xpr] || [file tail $xpr] ne "frs_clg400_pro
 }
 
 open_project $xpr
+source [file join $script_dir remove_legacy_rx_clock.tcl]
+frs_remove_legacy_rx_clock [file dirname $xpr]
 if {![string match -nocase "xc7z020clg400-*" [get_property PART [current_project]]]} {
   error "Expected an XC7Z020 CLG400 project."
 }
@@ -36,18 +38,14 @@ if {[llength $board_xdcs] != 1} {
 }
 set timing_xdc [file join $script_dir clg400_ad936x_provisional_io_timing.xdc]
 if {![file exists $timing_xdc]} { error "Missing timing XDC: $timing_xdc" }
-set existing [get_files -all -quiet $timing_xdc]
-if {[llength $existing] == 0} {
-  add_files -fileset constrs_1 -norecurse $timing_xdc
-  set existing [get_files -all -quiet $timing_xdc]
-}
-set_property IS_ENABLED true $existing
-set_property PROCESSING_ORDER LATE $existing
+source [file join $script_dir configure_clg400_profile_xdcs.tcl]
+frs_configure_clg400_profile_xdcs [file dirname $xpr] $script_dir $timing_xdc
 
 update_compile_order -fileset sources_1
 set candidate_dir [file join $work_root frs_clg400_timing_candidate_[clock seconds]_[pid]]
 save_project_as frs_clg400_timing_candidate $candidate_dir
 puts "PROVISIONAL_IO_TIMING_XDC=$timing_xdc"
+puts "PROFILE_RX_CLOCK_EARLY_XDC=[file join $script_dir clg400_rx_clock_early.xdc]"
 puts "DISABLED_GENERIC_XDC=$zc702_xdcs"
 puts "ENABLED_CLG400_BOARD_XDC=$board_xdcs"
 set timing_candidate_xpr [file join $candidate_dir frs_clg400_timing_candidate.xpr]

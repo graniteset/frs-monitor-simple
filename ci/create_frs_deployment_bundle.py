@@ -21,12 +21,29 @@ import sys
 import tempfile
 import zlib
 
-from check_vivado_route_reports import check_drc, check_timing
+from check_vivado_route_reports import check_drc, check_methodology, check_timing
 
 
 SYNC = bytes.fromhex("665599aa")
-FRS_DTB_PROPERTY = "graniteset,frs-packed-audio-v1"
+FRS_AUDIO_COMPATIBLE = "graniteset,frs-audio-iio-v1"
+RAW_IQ_COMPATIBLE = "adi,axi-ad9361-6.00.a"
+AXI_DMAC_COMPATIBLE = "adi,axi-dmac-1.00.a"
 PLUTO_MODEL = "Analog Devices PlutoSDR Rev.C (Z7020/AD9363)"
+REQUIRED_KERNEL_CONFIG = {
+    "CONFIG_FPGA": "y",
+    "CONFIG_FPGA_MGR_ZYNQ_FPGA": "y",
+    "CONFIG_CF_AXI_ADC": "y",
+    "CONFIG_IIO": "y",
+    "CONFIG_IIO_BUFFER": "y",
+    "CONFIG_IIO_BUFFER_DMA": "y",
+    "CONFIG_IIO_BUFFER_DMAENGINE": "y",
+    "CONFIG_FRS_AUDIO_IIO": "y",
+}
+PAGE_ALLOCATOR_FIX_UPSTREAM_COMMIT = "462a8e08e0e6287e5ce13187257edbf24213ed03"
+PAGE_ALLOCATOR_FIX_PATCH = (
+    Path(__file__).resolve().parents[1]
+    / "fpga/plutosky_r2/linux/0003-linux-5.15.94-page-allocator-free-race.patch"
+)
 
 
 class BundleError(RuntimeError):
@@ -39,6 +56,19 @@ def sha256(path: Path) -> str:
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def verify_page_allocator_fix_manifest(doc: dict) -> None:
+    """Require the exact reviewed allocator backport in every FRS kernel."""
+    if doc.get("kernel_allocator_fix_applied") is not True:
+        raise BundleError("Linux manifest does not attest the page-allocator race fix")
+    if doc.get("kernel_allocator_fix_upstream_commit") != PAGE_ALLOCATOR_FIX_UPSTREAM_COMMIT:
+        raise BundleError("Linux manifest names an unexpected page-allocator fix commit")
+    if not PAGE_ALLOCATOR_FIX_PATCH.is_file():
+        raise BundleError(f"reviewed page-allocator patch is missing: {PAGE_ALLOCATOR_FIX_PATCH}")
+    expected = sha256(PAGE_ALLOCATOR_FIX_PATCH)
+    if doc.get("kernel_allocator_fix_sha256") != expected:
+        raise BundleError("Linux manifest page-allocator patch hash does not match the reviewed patch")
 
 
 def read_checksums(route_dir: Path) -> dict[str, str]:
@@ -59,13 +89,15 @@ def verify_route(route_dir: Path) -> tuple[Path, Path, Path, dict[str, str]]:
     bit = route_dir / "system_top.bit"
     timing = route_dir / "reports/frs_impl_timing.rpt"
     drc = route_dir / "reports/frs_impl_drc.rpt"
+    methodology = route_dir / "reports/frs_impl_methodology.rpt"
     metadata = route_dir / "build-metadata.txt"
-    for path in (bit, timing, drc, metadata):
+    constraints = route_dir / "constraints.xdc"
+    for path in (bit, timing, drc, metadata, constraints, methodology):
         if not path.is_file() or path.stat().st_size == 0:
             raise BundleError(f"required route artifact missing/empty: {path}")
 
     sums = read_checksums(route_dir)
-    for path in (bit, timing, drc):
+    for path in (bit, timing, drc, metadata, constraints, methodology):
         relpath = path.relative_to(route_dir).as_posix()
         expected = sums.get(relpath)
         actual = sha256(path)
@@ -84,10 +116,19 @@ def verify_route(route_dir: Path) -> tuple[Path, Path, Path, dict[str, str]]:
     source_sha = fields.get("SOURCE_SHA", "")
     if not re.fullmatch(r"[0-9a-fA-F]{40}", source_sha):
         raise BundleError("route build metadata is missing a full source commit SHA")
+    constraints_sha = fields.get("CONSTRAINTS_SHA256", "")
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", constraints_sha):
+        raise BundleError("route build metadata is missing a full constraints SHA-256")
+    if constraints_sha.lower() != sha256(constraints):
+        raise BundleError("route constraints SHA-256 does not match build metadata")
     if not re.search(r"\| Device\s*:\s*7z020-clg400\s*$", timing.read_text(errors="replace"), re.M):
         raise BundleError("timing report is not for the PlutoSky 7z020-clg400 target")
 
-    failures = check_timing(timing) + check_drc(drc)
+    # Validate output-delay exceptions against the exact checksum-verified XDC
+    # packaged with this candidate, not merely against the timing report.
+    failures = check_timing(timing, constraints) + check_drc(drc)
+    method_failures, _ = check_methodology(methodology, constraints)
+    failures.extend(method_failures)
     text = timing.read_text(errors="replace")
     section = text.find("Design Timing Summary")
     summary = text[section:] if section >= 0 else ""
@@ -154,14 +195,73 @@ def verify_dtb(path: Path, fdtget: str) -> None:
     data = path.read_bytes()
     if len(data) < 8 or data[:4] != bytes.fromhex("d00dfeed"):
         raise BundleError("DTB lacks the flattened-device-tree magic")
-    model = subprocess.run([fdtget, "-t", "s", str(path), "/", "model"], check=True,
-                           text=True, capture_output=True).stdout.strip()
+
+    def properties(node: str) -> set[str]:
+        try:
+            result = subprocess.run([fdtget, "-p", str(path), node], check=True,
+                                    text=True, capture_output=True)
+        except subprocess.CalledProcessError as exc:
+            raise BundleError(f"DTB is missing required node {node}") from exc
+        return set(result.stdout.splitlines())
+
+    def value(node: str, prop: str, kind: str = "s") -> str:
+        try:
+            result = subprocess.run([fdtget, "-t", kind, str(path), node, prop], check=True,
+                                    text=True, capture_output=True)
+        except subprocess.CalledProcessError as exc:
+            raise BundleError(f"DTB node {node} lacks required property {prop}") from exc
+        return result.stdout.strip()
+
+    def enabled(node: str, node_props: set[str]) -> bool:
+        return "status" not in node_props or value(node, "status") != "disabled"
+
+    model = value("/", "model")
     if model != PLUTO_MODEL:
         raise BundleError(f"DTB model mismatch: expected {PLUTO_MODEL!r}, got {model!r}")
-    prop = subprocess.run([fdtget, "-p", str(path), "/fpga-axi@0/cf-ad9361-lpc@79020000"],
-                          check=True, text=True, capture_output=True).stdout.splitlines()
-    if FRS_DTB_PROPERTY not in prop:
-        raise BundleError(f"DTB is missing required FRS property {FRS_DTB_PROPERTY}")
+
+    raw_iq = "/fpga-axi@0/cf-ad9361-lpc@79020000"
+    raw_dma = "/fpga-axi@0/dma@7c400000"
+    unmapped_pl_nodes = (
+        ("/fpga-axi@0/i2c@41600000", "PL AXI IIC at 0x41600000"),
+        ("/fpga-axi@0/mwipcore@43c00000", "MathWorks PL IP core at 0x43c00000"),
+    )
+    audio_iio = "/fpga-axi@0/frs-audio-iio@7c450000"
+    audio_dma = "/fpga-axi@0/dma@7c440000"
+    raw_props = properties(raw_iq)
+    if value(raw_iq, "compatible") != RAW_IQ_COMPATIBLE or not enabled(raw_iq, raw_props):
+        raise BundleError("stock cf-ad9361-lpc is not the ordinary raw-IQ IIO endpoint")
+    if "graniteset,frs-packed-audio-v1" in raw_props:
+        raise BundleError("stock raw-IQ endpoint must not advertise the legacy packed-audio ABI")
+
+    raw_dma_props = properties(raw_dma)
+    if value(raw_dma, "compatible") != AXI_DMAC_COMPATIBLE or not enabled(raw_dma, raw_dma_props):
+        raise BundleError("stock raw-IQ DMA endpoint is missing or disabled")
+
+    # The current FRS bitstream does not implement these optional vendor PL
+    # peripherals. Leaving either stock DT node enabled allows a matching
+    # driver to probe an unmapped AXI address and potentially abort the Zynq.
+    # Enforce this at packaging time too; otherwise a stale DTB could be
+    # combined with a newer kernel or FIT after the Linux build gate passed.
+    for node, description in unmapped_pl_nodes:
+        node_props = properties(node)
+        if enabled(node, node_props):
+            raise BundleError(f"unmapped {description} must be disabled for the FRS image")
+
+    audio_props = properties(audio_iio)
+    if value(audio_iio, "compatible") != FRS_AUDIO_COMPATIBLE:
+        raise BundleError("DTB is missing the separate FRS audio IIO endpoint")
+    if "dmas" not in audio_props or "dma-names" not in audio_props:
+        raise BundleError("FRS audio IIO endpoint lacks its DMA reference")
+    if value(audio_iio, "dma-names") != "rx" or not enabled(audio_iio, audio_props):
+        raise BundleError("FRS audio IIO endpoint has an unexpected or disabled RX channel")
+    if value(audio_iio, "reg", "x").split() != ["7c450000", "1000"]:
+        raise BundleError("FRS status MMIO has an unexpected address range")
+
+    audio_dma_props = properties(audio_dma)
+    if value(audio_dma, "compatible") != AXI_DMAC_COMPATIBLE or not enabled(audio_dma, audio_dma_props):
+        raise BundleError("separate FRS audio DMA provider is missing or disabled")
+    if value(audio_dma, "reg", "x").split() != ["7c440000", "1000"]:
+        raise BundleError("FRS audio DMA provider has an unexpected register range")
 
 
 def verify_linux_manifest(path: Path, uimage: Path, dtb: Path) -> dict:
@@ -172,6 +272,7 @@ def verify_linux_manifest(path: Path, uimage: Path, dtb: Path) -> dict:
     if (doc.get("status") != "PASS" or doc.get("kernel_built") is not True
             or doc.get("kernel_patch_applied") is not True):
         raise BundleError("Linux manifest does not attest a completed kernel build")
+    verify_page_allocator_fix_manifest(doc)
     for key, artifact in (("uimage_sha256", uimage), ("dtb_sha256", dtb)):
         if doc.get(key) != sha256(artifact):
             raise BundleError(f"Linux manifest {key} does not match {artifact}")
@@ -183,12 +284,10 @@ def verify_linux_manifest(path: Path, uimage: Path, dtb: Path) -> dict:
             raise BundleError(f"Linux manifest has an invalid {key}")
     if not re.fullmatch(r"[0-9a-fA-F]{40}", doc["source_commit"]):
         raise BundleError("Linux manifest source_commit is not a full commit SHA")
-    required_config = {
-        "CONFIG_FPGA": "y", "CONFIG_FPGA_MGR_ZYNQ_FPGA": "y",
-        "CONFIG_IIO": "y", "CONFIG_IIO_BUFFER": "y", "CONFIG_IIO_BUFFER_DMA": "y",
-    }
-    if doc.get("required_kernel_config") != required_config:
-        raise BundleError("Linux manifest lacks required FPGA-manager/IIO config attestation")
+    if doc.get("kernel_config_matches_stock") is not True:
+        raise BundleError("Linux manifest does not attest the reviewed stock config plus FRS-only delta")
+    if doc.get("required_kernel_config") != REQUIRED_KERNEL_CONFIG:
+        raise BundleError("Linux manifest lacks required dual-IIO/DMAengine config attestation")
     return doc
 
 
@@ -237,6 +336,8 @@ def build(args: argparse.Namespace) -> dict:
             "uImage": args.uimage,
             "devicetree.dtb": args.dtb,
             "frs-web-armv7": args.server,
+            "constraints.xdc": route_dir / "constraints.xdc",
+            "frs_impl_methodology.rpt": route_dir / "reports/frs_impl_methodology.rpt",
         }
         for name, source in artifacts.items():
             shutil.copyfile(source, staging / name)
@@ -251,7 +352,8 @@ def build(args: argparse.Namespace) -> dict:
             "target": "PlutoSky R2 / Zynq-7020 CLG400 / AD9363 (assumed board profile)",
             "route_source_sha": route_metadata["SOURCE_SHA"],
             "route_artifacts": {name: sha256(route_dir / name) for name in (
-                "system_top.bit", "reports/frs_impl_timing.rpt", "reports/frs_impl_drc.rpt")},
+                "system_top.bit", "reports/frs_impl_timing.rpt", "reports/frs_impl_drc.rpt",
+                "reports/frs_impl_methodology.rpt", "constraints.xdc")},
             "linux_build_manifest": linux_manifest,
             "artifacts": {name: sha256(staging / name) for name in sorted(artifacts)},
             "kernel_uimage": kernel_info,

@@ -31,6 +31,8 @@ set rtl_rel [list \
   fpga/frs_async_fifo.sv \
   fpga/frs_fm_test_source.sv \
   fpga/frs_ad9361_dma_bridge.sv \
+  fpga/frs_fifo_wr_hold_delay.sv \
+  fpga/frs_status_axi_lite.sv \
   fpga/plutosky_r2/frs_plutosky_r2_stream.sv]
 set coeff_rel [list \
   fpga/coeffs/subband_q17.memh \

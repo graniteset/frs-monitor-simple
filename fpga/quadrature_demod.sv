@@ -28,6 +28,19 @@ module quadrature_demod #(
     reg signed [17:0] cordic_z;
     reg [4:0] iteration;
 
+    // Keep the registered multiply operands on synchronous reset so Vivado
+    // can use the DSP48 input registers. aresetn must be held low through an
+    // aclk edge; the integrating bridge provides that reset-stretch contract.
+    always @(posedge aclk) begin
+        if (!aresetn) begin
+            previous_i <= 16'sd0;
+            previous_q <= 16'sd0;
+        end else if (state == ST_IDLE && s_valid && s_ready) begin
+            previous_i <= s_i;
+            previous_q <= s_q;
+        end
+    end
+
     wire signed [31:0] ii_product = s_i * previous_i;
     wire signed [31:0] qq_product = s_q * previous_q;
     wire signed [31:0] qi_product = s_q * previous_i;
@@ -87,8 +100,6 @@ module quadrature_demod #(
     always @(posedge aclk or negedge aresetn) begin
         if (!aresetn) begin
             state <= ST_IDLE;
-            previous_i <= 16'sd0;
-            previous_q <= 16'sd0;
             cordic_x <= 35'sd0;
             cordic_y <= 35'sd0;
             cordic_z <= 18'sd0;
@@ -100,8 +111,6 @@ module quadrature_demod #(
                 m_valid <= 1'b0;
 
             if (state == ST_IDLE && s_valid && s_ready) begin
-                previous_i <= s_i;
-                previous_q <= s_q;
                 iteration <= 5'd0;
                 if (dot_product < 0) begin
                     cordic_x <= -{{2{dot_product[32]}}, dot_product};

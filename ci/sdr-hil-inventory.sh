@@ -3,7 +3,7 @@
 set -euo pipefail
 
 board_ip=192.168.2.1
-usb_interface=enp0s20f0u5
+usb_mac=${SDR_CI_USB_MAC:-00:e0:22:ee:4a:3a}
 key_file=${SDR_CI_SSH_KEY:-$HOME/.ssh/frs_sdr_ci}
 known_hosts_file=${SDR_CI_KNOWN_HOSTS:-$HOME/.ssh/frs_sdr_known_hosts}
 out_dir=${1:-work/sdr-hil-inventory}
@@ -16,10 +16,23 @@ fi
 
 route=$(ip -4 route get "$board_ip")
 printf '%s\n' "$route" | tee "$out_dir/route.txt"
-if [[ ! $route =~ (^|[[:space:]])dev[[:space:]]$usb_interface($|[[:space:]]) ]]; then
-  echo "Board route does not use the expected USB interface $usb_interface" >&2
+usb_interface=$(awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}' <<<"$route")
+if [[ -z $usb_interface || ! -r /sys/class/net/$usb_interface/address ]]; then
+  echo "Could not identify the network interface routed to $board_ip" >&2
   exit 1
 fi
+actual_mac=$(tr '[:upper:]' '[:lower:]' <"/sys/class/net/$usb_interface/address")
+expected_mac=$(tr '[:upper:]' '[:lower:]' <<<"$usb_mac")
+if [[ $actual_mac != "$expected_mac" ]]; then
+  echo "Board route uses $usb_interface with MAC $actual_mac; expected SDR USB MAC $expected_mac" >&2
+  exit 1
+fi
+driver_path=$(readlink -f "/sys/class/net/$usb_interface/device/driver" || true)
+if [[ ${driver_path##*/} != rndis_host ]]; then
+  echo "Board interface $usb_interface is not using rndis_host (driver: ${driver_path:-unknown})" >&2
+  exit 1
+fi
+printf 'board_usb_interface=%s\nboard_usb_mac=%s\n' "$usb_interface" "$actual_mac" | tee -a "$out_dir/route.txt"
 
 timeout 35s ssh -T -F /dev/null \
   -i "$key_file" \
@@ -69,6 +82,18 @@ printf 'inventory_status=pass\n'
 REMOTE
 
 sha256sum "$out_dir/route.txt" "$out_dir/inventory.txt" > "$out_dir/SHA256SUMS"
+
+# A prior bounded stock-IIO capture coincided with a USB disconnect and a
+# kernel Bad page state in a CMA page. Keep routine inventory runs away from
+# DMA until that stock-path fault is understood. Explicitly opt in only when
+# the board is idle and a human is watching the serial console.
+if [[ ${SDR_HIL_CAPTURE_IQ:-0} != 1 ]]; then
+  printf 'capture_status=skipped\ncapture_reason=explicit opt-in required after stock RX DMA kernel fault\n' \
+    | tee "$out_dir/capture.txt"
+  sha256sum "$out_dir/capture.txt" >> "$out_dir/SHA256SUMS"
+  echo 'Board inventory passed; RX DMA capture skipped (set SDR_HIL_CAPTURE_IQ=1 to opt in).' >&2
+  exit 0
+fi
 
 # Exercise the board's existing AD936x-to-DMA receive path with a small,
 # bounded capture. This reads RX samples only; it does not enable TX or alter

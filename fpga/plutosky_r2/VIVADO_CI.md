@@ -86,7 +86,8 @@ starts. Then start the runner interactively on the licensed desktop and stop
 it with Ctrl-C after the workflow finishes. Do not allow public fork or
 pull-request code onto this self-hosted runner.
 
-The workflow's timing parser requires nonnegative routed WNS and WHS, zero TNS
+The workflow's timing parser requires nonnegative routed WNS, at least 0.150 ns
+of routed worst-hold slack (WHS), zero TNS
 and THS / failing endpoints, zero unconstrained or partially constrained
 timing checks, and no Critical Warning or Error rows in the DRC summary. A
 candidate with incomplete provisional board I/O timing is expected to fail
@@ -94,3 +95,24 @@ closed; changing that gate requires reviewed timing evidence, not relaxing the
 parser. This workflow provides build evidence only. Passing timing is not
 permission to load the image; board programming remains a separate reviewed
 manual action.
+
+Each profile artifact contains a `route-evidence.json` manifest binding the
+GitHub run ID/attempt, source commit, `FRS_TEST_MODE`, profile name, build-start
+timestamp, both active profile XDCs (EARLY RX clock and LATE I/O timing), the
+post-cleanup inherited board XDC, candidate XPR, final post-hold-fix
+checkpoint, and routed timing, DRC, methodology, utilization, power, CDC, and
+clock-interaction reports. It also records the staged vendor-project and ADI
+IP catalog tree SHA-256 values. For every file it records the relative path,
+byte count, SHA-256, and filesystem modification timestamp. The report gate
+verifies this identity and every artifact before parsing the reports. The
+bitgen Tcl repeats both provenance verification and the strict report gate
+immediately before opening that same checkpoint. Any stale, changed, or
+mismatched artifact is rejected; `SHA256SUMS` also covers the evidence
+manifest.
+
+If routing finishes but has negative slack, the Tcl saves the reports and
+checkpoint and prints their paths before returning failure. The workflow
+still archives those diagnostics and runs the fail-closed report gate, but a
+failed gate (or any nonzero Vivado exit) cannot reach bitgen. A manifest proves
+which files were evaluated; it does not make a failing route acceptable or
+substitute for hardware validation.

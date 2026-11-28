@@ -15,11 +15,16 @@ profile. With --apply, it temporarily sets RX LO=465125000 Hz, sample rate
 original values on normal exit, error, INT, or TERM. RX gain mode/gain are
 recorded but never modified. COMMAND inherits FRS_IIO_URI.
 
-Example (after an FRS-compatible image is already loaded):
+Example, for the independent raw-IQ waterfall and FRS audio endpoints
+(after a matching FRS image is already loaded):
   ci/with_ad936x_frs_rx_profile.sh --uri usb: --apply -- \
-    ./web_go/frs-web-armv7 -listen 0.0.0.0:8765 -source frs-iio \
-    -iio-uri usb: -iio-device cf-ad9361-lpc \
-    -iio-elements voltage0,voltage1,voltage2,voltage3
+    ./web_go/frs-web-armv7 -listen 0.0.0.0:8765 -source frs-dual-iio \
+    -iio-uri usb: -iio-device frs-audio -iio-elements data0 \
+    -iq-device cf-ad9361-lpc -iq-elements voltage0,voltage1
+
+For only decoded FRS audio, use -source frs-iio with frs-audio/data0. For
+only the stock raw-IQ waterfall, use -source iq-iio with cf-ad9361-lpc and
+voltage0,voltage1. Never pass the raw-IQ device to the packed-audio decoder.
 
 No FPGA load, TX operation, or SD-card write is performed by this helper.
 EOF

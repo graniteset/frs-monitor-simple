@@ -1,0 +1,51 @@
+/dts-v1/;
+/plugin/;
+
+/*
+ * Adds the second AXI-DMAC provider and its dedicated FRS-audio IIO consumer.
+ * The stock cf-ad9361-lpc -> rx_dma endpoint is intentionally not modified.
+ *
+ * This overlay targets the verified PlutoSky R2 stock DTB, which was built
+ * without __symbols__. Its PS clock-controller phandle is therefore pinned to
+ * 0x2 (clock 16 is FCLK0), as verified in the captured DTB. The focused test
+ * checks this before applying the overlay. Revisit if the base DTB changes.
+ * IRQ 58 maps to free PS interrupt input 14 in the vendor Zynq block design;
+ * the corresponding PL wiring and HP0 connection still must be added by the
+ * Vivado BD build and verified there.
+ */
+
+/ {
+	fragment@0 {
+		target-path = "/fpga-axi@0";
+		__overlay__ {
+			frs_audio_dma: dma@7c440000 {
+				compatible = "adi,axi-dmac-1.00.a";
+				reg = <0x7c440000 0x1000>;
+				#dma-cells = <1>;
+				interrupts = <0 58 4>;
+				clocks = <0x2 0x10>;
+
+				adi,channels {
+					#size-cells = <0>;
+					#address-cells = <1>;
+
+					dma-channel@0 {
+						reg = <0>;
+						adi,source-bus-width = <64>;
+						adi,source-bus-type = <2>;
+						adi,destination-bus-width = <64>;
+						adi,destination-bus-type = <0>;
+					};
+				};
+			};
+
+			frs_audio_iio: frs-audio-iio@7c450000 {
+				compatible = "graniteset,frs-audio-iio-v1";
+				reg = <0x7c450000 0x1000>;
+				dmas = <&frs_audio_dma 0>;
+				dma-names = "rx";
+				/* Resource is mapped by the FRS IIO driver for its RO status attribute. */
+			};
+		};
+	};
+};

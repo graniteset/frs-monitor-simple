@@ -1,13 +1,14 @@
 package main
 
 import (
-	"bytes"
 	"crypto/rand"
 	_ "embed"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"io"
+	"log"
 	"math"
 	"net/http"
 	"net/url"
@@ -23,11 +24,15 @@ var dashboardHTML string
 type Server struct {
 	source *Hub
 	token  string
+	rawIQ  *RawIQCapture
 }
 
-func NewServer(source *Hub, token string) (*Server, error) {
+func NewServer(source *Hub, token string, rawIQCapture ...*RawIQCapture) (*Server, error) {
 	if source == nil {
 		return nil, errors.New("source is required")
+	}
+	if len(rawIQCapture) > 1 {
+		return nil, errors.New("at most one raw-IQ capture may be configured")
 	}
 	if token == "" {
 		b := make([]byte, 24)
@@ -38,7 +43,11 @@ func NewServer(source *Hub, token string) (*Server, error) {
 	} else if len(token) > 128 || strings.Trim(token, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != "" {
 		return nil, errors.New("token must contain only URL-safe characters")
 	}
-	return &Server{source: source, token: token}, nil
+	s := &Server{source: source, token: token}
+	if len(rawIQCapture) == 1 {
+		s.rawIQ = rawIQCapture[0]
+	}
+	return s, nil
 }
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -50,6 +59,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/channel-stream", s.channelStream)
 	mux.HandleFunc("/api/recording", s.recording)
 	mux.HandleFunc("/api/squelch", s.squelch)
+	if s.rawIQ != nil {
+		mux.HandleFunc("/api/raw-iq", s.rawIQDownload)
+	}
 	return securityHeaders(mux)
 }
 func securityHeaders(next http.Handler) http.Handler {
@@ -79,7 +91,7 @@ func (s *Server) root(w http.ResponseWriter, r *http.Request) {
 	}
 	snap := s.source.Summary()
 	label, _ := json.Marshal(snap.SessionLabel)
-	body := strings.NewReplacer("__TOKEN__", s.token, "__CENTER__", strconv.FormatInt(snap.CenterHz, 10), "__RATE__", strconv.Itoa(snap.SampleRate), "__AUDIO_RATE__", strconv.Itoa(snap.AudioRate), "__ARCHIVED__", strconv.FormatBool(snap.Archived), "__SESSION_LABEL__", string(label)).Replace(dashboardHTML)
+	body := strings.NewReplacer("__TOKEN__", s.token, "__CENTER__", strconv.FormatInt(snap.CenterHz, 10), "__RATE__", strconv.Itoa(snap.SampleRate), "__AUDIO_RATE__", strconv.Itoa(snap.AudioRate), "__ARCHIVED__", strconv.FormatBool(snap.Archived), "__ALIGNMENT_APPROXIMATE__", strconv.FormatBool(snap.AlignmentApproximate), "__SESSION_LABEL__", string(label)).Replace(dashboardHTML)
 	writeBytes(w, http.StatusOK, "text/html; charset=utf-8", []byte(body))
 }
 func (s *Server) updates(w http.ResponseWriter, r *http.Request) {
@@ -271,7 +283,7 @@ func (s *Server) recording(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rec, found := s.source.FindRecord(id)
-	if !found || rec.Path == "" {
+	if !found || !rec.AudioAvailable || rec.Path == "" {
 		writeBytes(w, 404, "text/plain", []byte("Recording unavailable"))
 		return
 	}
@@ -279,17 +291,105 @@ func (s *Server) recording(w http.ResponseWriter, r *http.Request) {
 		writeBytes(w, 409, "text/plain", []byte("Recording still active"))
 		return
 	}
-	b, rate, err := readWAV(rec.Path)
+	f, err := os.Open(rec.Path)
 	if err != nil {
 		writeBytes(w, 404, "text/plain", []byte("Recording unavailable"))
 		return
 	}
-	index := int(math.RoundToEven(offset*float64(rate))) * 2
-	if index > len(b) {
-		index = len(b)
+	defer f.Close()
+	stat, err := f.Stat()
+	if err != nil {
+		writeBytes(w, 404, "text/plain", []byte("Recording unavailable"))
+		return
 	}
-	writeBytes(w, 200, "audio/wav", wavBytes(b[index:], rate))
+	info, err := inspectWAV(f, stat.Size())
+	if err != nil {
+		writeBytes(w, 404, "text/plain", []byte("Recording unavailable"))
+		return
+	}
+	totalFrames := info.dataSize / 2
+	frameOffset := totalFrames
+	requestedOffset := math.RoundToEven(offset * float64(info.rate))
+	if requestedOffset < float64(totalFrames) {
+		frameOffset = int64(requestedOffset)
+	}
+	remainingBytes := (totalFrames - frameOffset) * 2
+	// A RIFF/WAVE response has a 32-bit size field. Valid input RIFF files
+	// already satisfy this, but keep the output invariant explicit.
+	if remainingBytes < 0 || remainingBytes > int64(^uint32(0))-36 {
+		writeBytes(w, 416, "text/plain", []byte("Recording is too large for RIFF/WAVE"))
+		return
+	}
+	header := wavHeader(uint32(remainingBytes), info.rate)
+	w.Header().Set("Content-Type", "audio/wav")
+	w.Header().Set("Content-Length", strconv.FormatInt(int64(len(header))+remainingBytes, 10))
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(header)
+	if remainingBytes > 0 {
+		_, _ = io.CopyN(w, io.NewSectionReader(f, info.dataOffset+frameOffset*2, remainingBytes), remainingBytes)
+	}
 }
+
+func (s *Server) rawIQDownload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		methodNotAllowed(w)
+		return
+	}
+	if !s.authorized(w, r) {
+		return
+	}
+	snapshot, err := s.rawIQ.Snapshot()
+	if err != nil {
+		log.Printf("raw-IQ download snapshot failed: %v", err)
+		writeBytes(w, http.StatusInternalServerError, "text/plain", []byte("Raw-IQ capture is unavailable"))
+		return
+	}
+	f, err := os.Open(snapshot.Path)
+	if err != nil {
+		log.Printf("raw-IQ download open failed: %v", err)
+		writeBytes(w, http.StatusInternalServerError, "text/plain", []byte("Raw-IQ capture is unavailable"))
+		return
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.Size() < snapshot.Bytes {
+		log.Printf("raw-IQ download file changed or shortened: expected at least %d bytes: %v", snapshot.Bytes, err)
+		writeBytes(w, http.StatusInternalServerError, "text/plain", []byte("Raw-IQ capture changed during download setup"))
+		return
+	}
+	state := "capturing"
+	if snapshot.Closed {
+		state = "stopped"
+	}
+	if snapshot.LimitReached {
+		state = "limit-reached"
+	}
+	if snapshot.PersistenceError != "" {
+		state = "persistence-error"
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", `attachment; filename="raw-iq-s16le-iq.bin"`)
+	w.Header().Set("Content-Length", strconv.FormatInt(snapshot.Bytes, 10))
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-IQ-Sample-Format", rawIQCaptureSampleFormat)
+	w.Header().Set("X-IQ-Sample-Rate-Hz", snapshot.sampleRateHeader())
+	w.Header().Set("X-IQ-Center-Frequency-Hz", snapshot.centerHeader())
+	w.Header().Set("X-IQ-Full-Scale", snapshot.fullScaleHeader())
+	w.Header().Set("X-IQ-Capture-Max-Bytes", strconv.FormatInt(snapshot.MaxBytes, 10))
+	w.Header().Set("X-IQ-Capture-State", state)
+	w.Header().Set("X-IQ-Capture-Limit-Reached", strconv.FormatBool(snapshot.LimitReached))
+	w.Header().Set("X-IQ-Capture-Trailing-Bytes-Discarded", strconv.Itoa(snapshot.TailDiscarded))
+	w.Header().Set("X-IQ-Capture-Pending-Tail-Bytes", strconv.Itoa(snapshot.PendingTail))
+	w.Header().Set("X-IQ-Capture-Error", snapshot.PersistenceError)
+	w.WriteHeader(http.StatusOK)
+	if snapshot.Bytes > 0 {
+		if _, err := io.CopyN(w, io.NewSectionReader(f, 0, snapshot.Bytes), snapshot.Bytes); err != nil {
+			log.Printf("raw-IQ download stream ended early: %v", err)
+		}
+	}
+}
+
 func (s *Server) squelch(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		methodNotAllowed(w)
@@ -330,30 +430,64 @@ func (s *Server) renderPCM(channel int, start float64, n, rate int, records []Re
 		if r.Channel != channel || b <= a || r.Path == "" {
 			continue
 		}
-		data, sourceRate, err := readWAV(r.Path)
+		f, err := os.Open(r.Path)
 		if err != nil {
+			continue
+		}
+		stat, err := f.Stat()
+		if err != nil {
+			f.Close()
+			continue
+		}
+		info, err := inspectWAV(f, stat.Size())
+		if err != nil {
+			f.Close()
 			continue
 		}
 		first := max(0, int(math.RoundToEven((a-start)*float64(rate))))
 		last := min(n, int(math.RoundToEven((b-start)*float64(rate))))
 		if last <= first {
+			f.Close()
+			continue
+		}
+		firstPos := (start + float64(first)/float64(rate) - r.Start) * float64(info.rate)
+		lastPos := (start + float64(last-1)/float64(rate) - r.Start) * float64(info.rate)
+		windowFirst := int64(math.Floor(math.Min(firstPos, lastPos)))
+		if windowFirst < 0 {
+			windowFirst = 0
+		}
+		windowEnd := int64(math.Floor(math.Max(firstPos, lastPos))) + 2 // Include interpolation's high sample.
+		totalFrames := info.dataSize / 2
+		if windowEnd > totalFrames {
+			windowEnd = totalFrames
+		}
+		if windowEnd < windowFirst {
+			windowEnd = windowFirst
+		}
+		data, err := readWAVRangeAt(f, info, windowFirst, windowEnd-windowFirst)
+		f.Close()
+		if err != nil {
 			continue
 		}
 		for dst := first; dst < last; dst++ {
-			srcPos := (start + float64(dst)/float64(rate) - r.Start) * float64(sourceRate)
+			srcPos := (start + float64(dst)/float64(rate) - r.Start) * float64(info.rate)
 			lo := int(math.Floor(srcPos))
 			hi := lo + 1
 			if lo < 0 {
 				lo = 0
 			}
-			if hi*2 >= len(data) {
+			if int64(hi) >= totalFrames {
 				hi = lo
 			}
-			if lo*2 >= len(data) {
+			if int64(lo) >= totalFrames {
 				continue
 			}
-			v0 := float64(int16(binary.LittleEndian.Uint16(data[lo*2:])))
-			v1 := float64(int16(binary.LittleEndian.Uint16(data[hi*2:])))
+			localLo, localHi := int64(lo)-windowFirst, int64(hi)-windowFirst
+			if localLo < 0 || localHi < 0 || localLo*2+1 >= int64(len(data)) || localHi*2+1 >= int64(len(data)) {
+				continue
+			}
+			v0 := float64(int16(binary.LittleEndian.Uint16(data[localLo*2:])))
+			v1 := float64(int16(binary.LittleEndian.Uint16(data[localHi*2:])))
 			v := int16(math.RoundToEven(v0 + (v1-v0)*(srcPos-float64(lo))))
 			binary.LittleEndian.PutUint16(out[dst*2:], uint16(v))
 		}
@@ -378,7 +512,7 @@ func (s *Server) renderPCM(channel int, start float64, n, rate int, records []Re
 }
 
 func publicRecord(r Record) map[string]any {
-	return map[string]any{"id": r.ID, "channel": r.Channel, "frequency": r.Frequency, "start": r.Start, "end": r.End}
+	return map[string]any{"id": r.ID, "channel": r.Channel, "frequency": r.Frequency, "start": r.Start, "end": r.End, "audio_available": r.AudioAvailable}
 }
 func writeBytes(w http.ResponseWriter, status int, content string, b []byte) {
 	w.Header().Set("Content-Type", content)
@@ -426,57 +560,172 @@ func parseFloatRequired(q url.Values, key string) (float64, error) {
 	return parseFloat(q, key, 0)
 }
 
-// readWAV supports the mono 16-bit PCM wave files written by the Python app.
-func readWAV(path string) ([]byte, int, error) {
-	b, e := osReadFile(path)
-	if e != nil {
-		return nil, 0, e
-	}
-	if len(b) < 44 || string(b[:4]) != "RIFF" || string(b[8:12]) != "WAVE" {
-		return nil, 0, errors.New("invalid wav")
-	}
-	rate, channels, bits, pcmFormat := 0, 0, 0, uint16(0)
-	for p := 12; p+8 <= len(b); {
-		n := int(binary.LittleEndian.Uint32(b[p+4 : p+8]))
-		if n < 0 || p+8+n > len(b) {
-			return nil, 0, errors.New("bad wav chunk")
-		}
-		switch string(b[p : p+4]) {
-		case "fmt ":
-			if n < 16 {
-				return nil, 0, errors.New("short WAV fmt chunk")
-			}
-			pcmFormat = binary.LittleEndian.Uint16(b[p+8 : p+10])
-			channels = int(binary.LittleEndian.Uint16(b[p+10 : p+12]))
-			rate = int(binary.LittleEndian.Uint32(b[p+12 : p+16]))
-			bits = int(binary.LittleEndian.Uint16(b[p+22 : p+24]))
-		case "data":
-			if pcmFormat != 1 || channels != 1 || bits != 16 || rate < 8000 || rate > 48000 {
-				return nil, 0, errors.New("unsupported WAV format")
-			}
-			return b[p+8 : p+8+n], rate, nil
-		}
-		p += 8 + n + (n & 1)
-	}
-	return nil, 0, errors.New("missing data chunk")
-}
-func wavBytes(pcm []byte, rate int) []byte {
-	var b bytes.Buffer
-	b.WriteString("RIFF")
-	binary.Write(&b, binary.LittleEndian, uint32(36+len(pcm)))
-	b.WriteString("WAVEfmt ")
-	binary.Write(&b, binary.LittleEndian, uint32(16))
-	binary.Write(&b, binary.LittleEndian, uint16(1))
-	binary.Write(&b, binary.LittleEndian, uint16(1))
-	binary.Write(&b, binary.LittleEndian, uint32(rate))
-	binary.Write(&b, binary.LittleEndian, uint32(rate*2))
-	binary.Write(&b, binary.LittleEndian, uint16(2))
-	binary.Write(&b, binary.LittleEndian, uint16(16))
-	b.WriteString("data")
-	binary.Write(&b, binary.LittleEndian, uint32(len(pcm)))
-	b.Write(pcm)
-	return b.Bytes()
+type wavInfo struct {
+	dataOffset int64
+	dataSize   int64
+	rate       int
 }
 
-// osReadFile is a seam for tests without changing the production WAV path.
-var osReadFile = os.ReadFile
+// inspectWAV validates the complete declared RIFF chunk area, but reads only
+// chunk headers and the small fmt payload. Playback callers can then range-read
+// just the samples they need rather than loading an entire session WAV.
+func inspectWAV(r io.ReaderAt, fileSize int64) (wavInfo, error) {
+	var out wavInfo
+	var header [12]byte
+	if fileSize < int64(len(header)) || readAtExactly(r, header[:], 0) != nil || string(header[:4]) != "RIFF" || string(header[8:12]) != "WAVE" {
+		return out, errors.New("invalid WAV header")
+	}
+	riffEnd := int64(binary.LittleEndian.Uint32(header[4:8])) + 8
+	if riffEnd < int64(len(header)) || riffEnd > fileSize {
+		return out, errors.New("invalid RIFF bounds")
+	}
+	fmtFound, dataFound := false, false
+	for off := int64(12); off < riffEnd; {
+		if riffEnd-off < 8 {
+			return out, errors.New("truncated WAV chunk header")
+		}
+		var chunk [8]byte
+		if err := readAtExactly(r, chunk[:], off); err != nil {
+			return out, errors.New("truncated WAV chunk header")
+		}
+		chunkSize := int64(binary.LittleEndian.Uint32(chunk[4:8]))
+		payload := off + 8
+		if chunkSize > riffEnd-payload {
+			return out, errors.New("WAV chunk exceeds RIFF bounds")
+		}
+		chunkEnd := payload + chunkSize
+		paddedEnd := chunkEnd + (chunkSize & 1)
+		if paddedEnd > riffEnd {
+			return out, errors.New("missing WAV odd-byte chunk padding")
+		}
+		switch string(chunk[:4]) {
+		case "fmt ":
+			if chunkSize < 16 {
+				return out, errors.New("short WAV fmt chunk")
+			}
+			var format [16]byte
+			if err := readAtExactly(r, format[:], payload); err != nil {
+				return out, errors.New("truncated WAV fmt chunk")
+			}
+			formatTag := binary.LittleEndian.Uint16(format[0:2])
+			channels := binary.LittleEndian.Uint16(format[2:4])
+			rate := binary.LittleEndian.Uint32(format[4:8])
+			byteRate := binary.LittleEndian.Uint32(format[8:12])
+			blockAlign := binary.LittleEndian.Uint16(format[12:14])
+			bits := binary.LittleEndian.Uint16(format[14:16])
+			if formatTag != 1 || channels != 1 || rate < 8000 || rate > 48000 || byteRate != rate*2 || blockAlign != 2 || bits != 16 {
+				return out, errors.New("unsupported WAV format")
+			}
+			out.rate = int(rate)
+			fmtFound = true
+		case "data":
+			if dataFound || chunkSize == 0 || chunkSize&1 != 0 {
+				return out, errors.New("invalid or odd-aligned WAV data chunk")
+			}
+			out.dataOffset = payload
+			out.dataSize = chunkSize
+			dataFound = true
+		}
+		off = paddedEnd
+	}
+	if !fmtFound || !dataFound {
+		return wavInfo{}, errors.New("WAV requires fmt and non-empty data chunks")
+	}
+	return out, nil
+}
+
+func readAtExactly(r io.ReaderAt, b []byte, off int64) error {
+	n, err := r.ReadAt(b, off)
+	if n != len(b) {
+		if err == nil {
+			err = io.ErrUnexpectedEOF
+		}
+		return err
+	}
+	return nil
+}
+
+// readWAVRangeAt returns at most count mono signed-16 PCM frames beginning at
+// first. Its memory and disk work are proportional to the requested interval.
+func readWAVRangeAt(r io.ReaderAt, info wavInfo, first, count int64) ([]byte, error) {
+	if first < 0 || count < 0 {
+		return nil, errors.New("invalid WAV sample range")
+	}
+	frames := info.dataSize / 2
+	if first >= frames || count == 0 {
+		return []byte{}, nil
+	}
+	if count > frames-first {
+		count = frames - first
+	}
+	maxInt := int64(^uint(0) >> 1)
+	if count > maxInt/2 {
+		return nil, errors.New("WAV sample range is too large")
+	}
+	b := make([]byte, int(count*2))
+	if err := readAtExactly(r, b, info.dataOffset+first*2); err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+// readWAV is retained for small test/fixture callers. Runtime playback uses
+// readWAVRangeAt and never allocates the full WAV payload for each poll.
+func readWAV(path string) ([]byte, int, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer f.Close()
+	stat, err := f.Stat()
+	if err != nil {
+		return nil, 0, err
+	}
+	info, err := inspectWAV(f, stat.Size())
+	if err != nil {
+		return nil, 0, err
+	}
+	pcm, err := readWAVRangeAt(f, info, 0, info.dataSize/2)
+	return pcm, info.rate, err
+}
+
+// validWAVPath checks only the RIFF/WAVE structure and format header. It skips
+// audio data rather than loading potentially long fixture recordings into RAM
+// just to decide whether a conversation marker can be played.
+func validWAVPath(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	_, err = inspectWAV(f, info.Size())
+	return err == nil
+}
+
+func wavBytes(pcm []byte, rate int) []byte {
+	b := make([]byte, 44+len(pcm))
+	copy(b, wavHeader(uint32(len(pcm)), rate))
+	copy(b[44:], pcm)
+	return b
+}
+
+func wavHeader(dataBytes uint32, rate int) []byte {
+	b := make([]byte, 44)
+	copy(b[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(b[4:8], 36+dataBytes)
+	copy(b[8:16], "WAVEfmt ")
+	binary.LittleEndian.PutUint32(b[16:20], 16)
+	binary.LittleEndian.PutUint16(b[20:22], 1)
+	binary.LittleEndian.PutUint16(b[22:24], 1)
+	binary.LittleEndian.PutUint32(b[24:28], uint32(rate))
+	binary.LittleEndian.PutUint32(b[28:32], uint32(rate*2))
+	binary.LittleEndian.PutUint16(b[32:34], 2)
+	binary.LittleEndian.PutUint16(b[34:36], 16)
+	copy(b[36:40], "data")
+	binary.LittleEndian.PutUint32(b[40:44], dataBytes)
+	return b
+}

@@ -154,6 +154,13 @@ bindings): run `generate_assets.py`, `generate_ddc_vectors.py`,
 `generate_pfb_vectors.py`, `generate_fm_vectors.py`, then
 `generate_audio_vectors.py`, in that order.
 
-No Vivado board project or simulator is included in this repository yet. Add
-these generic blocks at the eventual receive-DSP input and adapt only the
-wrapper/control interface to that board's existing AD936x design.
+The portable DSP modules and Icarus testbenches are included here. A separate
+CLG400 board-integration flow now exists under `plutosky_r2/`: its Tcl builds a
+disposable copy of the vendor design, inserts the AD9363 adapter/async FIFO,
+FRS DSP and second DMA/status path, while preserving the stock raw-IQ DMA.
+The vendor Vivado XPR/archive and generated ADI IP catalog are intentionally
+external, runner-provisioned inputs validated by pinned hashes; this GitHub
+repository alone is not a complete Vivado project checkout. The board-level
+candidate has not passed its latest routed hold/methodology gate and has not
+been validated on hardware. See `plutosky_r2/README.md` before treating it as
+deployable.
