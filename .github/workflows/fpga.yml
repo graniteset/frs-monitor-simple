@@ -15,20 +15,35 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Fetch pinned PlutoSky-R2 ADI HDL sources for DMA BRAM collision check
+        uses: actions/checkout@v4
+        with:
+          repository: OpenSourceSDRLab/PlutoSky-R2
+          ref: a8a7a970b8261217aca77c1a31c400b9fb850259
+          path: work/vendor_plutosky_r2
+          persist-credentials: false
+
       - uses: actions/setup-go@v5
         with:
           go-version: '1.27.1'
           cache: false
 
+      - name: Test Go receiver and run static analysis
+        working-directory: web_go
+        run: |
+          go test ./...
+          go vet ./...
+
       - name: Install open-source HDL tools
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y iverilog verilator yosys tcl
+          sudo apt-get install --no-install-recommends -y iverilog verilator yosys tcl device-tree-compiler
 
       - name: Lint board-independent RTL
         run: |
           # Blocking assignments inside pure helper functions are intentional.
           verilator --lint-only --Wall -Wno-BLKSEQ -Wno-TIMESCALEMOD --top-module frs_ad9361_rx_adapter fpga/frs_ad9361_rx_adapter.sv
+          verilator --lint-only --Wall -Wno-BLKSEQ -Wno-TIMESCALEMOD --top-module frs_status_axi_lite fpga/frs_status_axi_lite.sv
           verilator --lint-only --Wall -Wno-BLKSEQ -Wno-TIMESCALEMOD --top-module iq_test_source fpga/iq_test_source.sv
           verilator --lint-only --Wall -Wno-BLKSEQ --top-module axis_iq_mux fpga/axis_iq_mux.sv
           verilator --lint-only --Wall -Wno-BLKSEQ --top-module band_ddc_decimator fpga/band_ddc_decimator.sv
@@ -62,3 +77,21 @@ jobs:
 
       - name: Verify CLG400 BUFIO patch is isolated and source-checked
         run: python3 -m unittest ci.test_clg400_bufio_patch
+
+      - name: Verify Vivado bitstreams are gated after hold repair
+        run: python3 -m unittest ci.test_frs_bitstream_gating
+
+      - name: Verify the disposable ARM kernel build driver
+        run: python3 -m unittest ci.test_frs_kernel_build ci.test_frs_audio_iio_driver ci.test_prepare_adi_linux_source
+
+      - name: Verify composed FRS device tree retains stock raw-IQ DMA
+        run: python3 ci/test_frs_dual_path_overlay.py
+
+      - name: Verify the non-destructive PlutoSky development-card workflow
+        run: python3 -m unittest ci.test_plutosky_dev_sd_bundle
+
+      - name: Verify SDR HIL dispatch requires protected-branch operator confirmation
+        run: python3 -m unittest ci.test_sdr_hil_workflow
+
+      - name: Run complete Python CI tooling and packaging regression suite
+        run: python3 -m unittest discover -s ci -p 'test_*.py'

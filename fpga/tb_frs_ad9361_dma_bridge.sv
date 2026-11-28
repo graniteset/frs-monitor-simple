@@ -221,6 +221,21 @@ module tb_frs_ad9361_dma_bridge;
         repeat (6) @(posedge dsp_clk);
         @(negedge dsp_clk);
         resetn = 1'b1;
+        #0.1;
+        if (dut.core_aresetn || dut.dsp_capture_active)
+            $fatal(1, "DSP core reset released asynchronously with external reset");
+        @(posedge dsp_clk);
+        #0.1;
+        if (dut.core_aresetn || !dut.dsp_capture_active)
+            $fatal(1, "DSP capture control was not sampled on the first reset-release edge");
+        @(posedge dsp_clk);
+        #0.1;
+        if (dut.core_aresetn)
+            $fatal(1, "DSP core reset released before local reset synchronization completed");
+        @(posedge dsp_clk);
+        #0.1;
+        if (!dut.core_aresetn)
+            $fatal(1, "DSP core reset did not release after synchronized reset and capture start");
         wait (accepted_iq_samples >= 126_000);
         repeat (100) @(posedge dsp_clk);
         if (!dma_dump_enabled &&
@@ -271,6 +286,73 @@ module tb_frs_ad9361_dma_bridge;
             $display("channel %0d RMS-squared=%0d / %0d", report_ch,
                      active1_channel_energy[report_ch] / active1_count,
                      active2_channel_energy[report_ch] / active2_count);
+
+        // The DMA descriptor signal must not directly drive the DSP reset
+        // tree. Its sampled state changes on dsp_clk, then the registered
+        // reset output clears/releases the signal chain on the following edge.
+        if (!dut.core_aresetn || !dut.dsp_capture_active)
+            $fatal(1, "capture should be active before descriptor stop test");
+        @(negedge dsp_clk);
+        #0.1 xfer_req = 1'b0;
+        #0.1;
+        if (!dut.core_aresetn || !dut.dsp_capture_active)
+            $fatal(1, "DSP core reset reacted asynchronously to descriptor stop");
+        @(posedge dsp_clk);
+        #0.1;
+        if (!dut.core_aresetn || dut.dsp_capture_active)
+            $fatal(1, "descriptor stop was not sampled before reset assertion");
+        @(posedge dsp_clk);
+        #0.1;
+        if (dut.core_aresetn || dut.test_source.burst_pos !== 33'd0)
+            $fatal(1, "descriptor stop did not synchronously clear DSP test-source state");
+
+        @(negedge dsp_clk);
+        #0.1 xfer_req = 1'b1;
+        #0.1;
+        if (dut.core_aresetn || dut.dsp_capture_active)
+            $fatal(1, "DSP core reset released asynchronously on descriptor start");
+        @(posedge dsp_clk);
+        #0.1;
+        if (dut.core_aresetn || !dut.dsp_capture_active)
+            $fatal(1, "descriptor start was not sampled before reset release");
+        @(posedge dsp_clk);
+        #0.1;
+        if (!dut.core_aresetn || dut.test_source.burst_pos !== 33'd0)
+            $fatal(1, "descriptor start did not release DSP after a clean reset");
+        $display("PASS: descriptor stop/start is sampled in dsp_clk and clears/releases the DSP chain cleanly");
+
+        // Check the ADC-domain reset contract independently of the DSP/audio
+        // checks: assert between ADC edges, then release between edges. The
+        // sticky flag must clear asynchronously, remain reset through the
+        // first two ADC edges, and only observe pair_mismatch on the third.
+        force dut.pair_mismatch = 1'b1;
+        @(posedge adc_clk);
+        #0.1;
+        if (!pair_mismatch_seen)
+            $fatal(1, "reset test setup failed: sticky mismatch flag did not set");
+        #0.1 resetn = 1'b0;
+        #0.1;
+        if (pair_mismatch_seen || dut.adc_domain_resetn)
+            $fatal(1, "ADC reset assertion did not asynchronously clear local state");
+        @(negedge adc_clk);
+        #0.1 resetn = 1'b1;
+        #0.1;
+        if (dut.adc_domain_resetn || pair_mismatch_seen)
+            $fatal(1, "ADC reset released before a synchronizing clock edge");
+        repeat (2) begin
+            @(posedge adc_clk);
+            #0.1;
+            if (pair_mismatch_seen)
+                $fatal(1, "ADC-domain sticky flag escaped reset before synchronization");
+        end
+        if (!dut.adc_domain_resetn)
+            $fatal(1, "ADC reset did not release after two ADC clock edges");
+        @(posedge adc_clk);
+        #0.1;
+        if (!pair_mismatch_seen)
+            $fatal(1, "ADC-domain sticky flag did not resume after synchronized release");
+        release dut.pair_mismatch;
+        $display("PASS: ADC reset asserts asynchronously and releases after two adc_clk edges");
         $finish;
     end
 endmodule

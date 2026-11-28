@@ -1,0 +1,25 @@
+/dts-v1/;
+/plugin/;
+
+/*
+ * The FRS PL design intentionally has neither the optional AXI IIC at
+ * 0x41600000 nor the MathWorks IP core at 0x43c00000. The stock Pluto DTB
+ * describes both peripherals as enabled, so their drivers could probe
+ * unmapped AXI address ranges. Disable only those FRS-incompatible nodes;
+ * the stock DTB stays intact.
+ */
+/ {
+	fragment@0 {
+		target-path = "/fpga-axi@0/i2c@41600000";
+		__overlay__ {
+			status = "disabled";
+		};
+	};
+
+	fragment@1 {
+		target-path = "/fpga-axi@0/mwipcore@43c00000";
+		__overlay__ {
+			status = "disabled";
+		};
+	};
+};

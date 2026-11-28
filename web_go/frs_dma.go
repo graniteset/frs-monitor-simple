@@ -52,19 +52,31 @@ func DecodeFRSDMAWord(b []byte) ([2]FRSRecord, error) {
 // source. The capture does not contain IQ or an RF FFT: waterfall rows are
 // explicitly audio-activity indicators at channel frequencies, not spectrum.
 type FRSDMAIngestor struct {
-	hub           *Hub
-	start         time.Time
-	seq           int64
-	buffers       [22][]int16
-	active        [22]bool
-	activeID      [22]int64
-	nextRecordID  int64
-	activityFloor float64
-	gates         [22]audioRMSGate
+	hub             *Hub
+	start           time.Time
+	publishActivity bool
+	seq             int64
+	buffers         [22][]int16
+	active          [22]bool
+	activeID        [22]int64
+	nextRecordID    int64
+	activityFloor   float64
+	gates           [22]audioRMSGate
 }
 
 func NewFRSDMAIngestor(h *Hub) *FRSDMAIngestor {
-	i := &FRSDMAIngestor{hub: h, start: time.Now(), activityFloor: 1}
+	return NewFRSDMAIngestorAt(h, time.Now(), true)
+}
+
+// NewFRSDMAIngestorAt lets the dual-IIO source share an approximate capture
+// epoch with the raw-IQ waterfall. publishActivity is false when a real IQ FFT
+// supplies the waterfall rows; otherwise this adapter retains its legacy
+// channel-activity visualization.
+func NewFRSDMAIngestorAt(h *Hub, captureStart time.Time, publishActivity bool) *FRSDMAIngestor {
+	if captureStart.IsZero() {
+		captureStart = time.Now()
+	}
+	i := &FRSDMAIngestor{hub: h, start: captureStart, publishActivity: publishActivity, activityFloor: 1}
 	for n := range i.buffers {
 		i.buffers[n] = make([]int16, 0, frsDMASamplesPerChunk)
 	}
@@ -83,8 +95,7 @@ func (i *FRSDMAIngestor) Ingest(r io.Reader) error {
 	for {
 		_, err := io.ReadFull(r, word)
 		if err == io.EOF {
-			i.flushRemainder()
-			return nil
+			return i.flushRemainder()
 		}
 		if err != nil {
 			return fmt.Errorf("read FRS DMA stream: %w", err)
@@ -98,7 +109,9 @@ func (i *FRSDMAIngestor) Ingest(r io.Reader) error {
 			*buf = append(*buf, rec.Sample)
 		}
 		for i.ready() {
-			i.flush(frsDMASamplesPerChunk)
+			if err := i.flush(frsDMASamplesPerChunk); err != nil {
+				return err
+			}
 		}
 	}
 }
@@ -112,7 +125,7 @@ func (i *FRSDMAIngestor) ready() bool {
 	return true
 }
 
-func (i *FRSDMAIngestor) flushRemainder() {
+func (i *FRSDMAIngestor) flushRemainder() error {
 	minCount := frsDMASamplesPerChunk
 	for n := range i.buffers {
 		if len(i.buffers[n]) < minCount {
@@ -122,7 +135,9 @@ func (i *FRSDMAIngestor) flushRemainder() {
 	// Compute the end before flush increments the full-window sequence number.
 	end := float64(i.start.UnixNano())/1e9 + float64(i.seq*frsDMASamplesPerChunk+int64(minCount))/float64(defaultAudioRate)
 	if minCount > 0 {
-		i.flush(minCount)
+		if err := i.flush(minCount); err != nil {
+			return err
+		}
 	}
 	for n, active := range i.active {
 		if active {
@@ -130,12 +145,16 @@ func (i *FRSDMAIngestor) flushRemainder() {
 			i.active[n] = false
 		}
 	}
+	return nil
 }
 
-func (i *FRSDMAIngestor) flush(count int) {
+func (i *FRSDMAIngestor) flush(count int) error {
 	stamp := float64(i.start.UnixNano())/1e9 + float64(i.seq*frsDMASamplesPerChunk)/float64(defaultAudioRate)
 	pcmByChannel := make([][]byte, 22)
-	row := make([]byte, defaultFFTBins)
+	var row []byte
+	if i.publishActivity {
+		row = make([]byte, defaultFFTBins)
+	}
 	for n := 0; n < 22; n++ {
 		buf := i.buffers[n]
 		pcm := make([]byte, count*2)
@@ -156,18 +175,26 @@ func (i *FRSDMAIngestor) flush(count int) {
 		}
 		channel := n + 1
 		freq := frsChannelHz[channel-1]
-		bin := int(math.Round(float64(freq-(i.hub.centerHz-int64(i.hub.sampleRate/2))) * float64(defaultFFTBins) / float64(i.hub.sampleRate)))
-		if bin >= 0 && bin < len(row) {
-			row[bin] = 18
-			if isActive {
-				row[bin] = byte(math.Max(64, math.Min(255, 64+20*math.Log10(1+rms))))
+		if i.publishActivity {
+			bin := int(math.Round(float64(freq-(i.hub.centerHz-int64(i.hub.sampleRate/2))) * float64(defaultFFTBins) / float64(i.hub.sampleRate)))
+			if bin >= 0 && bin < len(row) {
+				row[bin] = 18
+				if isActive {
+					row[bin] = byte(math.Max(64, math.Min(255, 64+20*math.Log10(1+rms))))
+				}
+				if isActive {
+					row[bin] = max(row[bin], byte(90))
+				}
 			}
 		}
-		if isActive {
-			row[bin] = max(row[bin], byte(90))
-		}
 		pcmByChannel[n] = pcm
-		_ = i.hub.AddChannelAudio(ChannelChunk{Seq: i.seq*22 + int64(channel), Channel: channel, Start: stamp, PCM: pcm})
+		// Retain only gated-open channel audio. Playback reconstructs missing
+		// intervals as silence, so long inactive spans consume no chunk slots.
+		if isActive {
+			if err := i.hub.AddChannelAudio(ChannelChunk{Seq: i.seq*22 + int64(channel), Channel: channel, Start: stamp, PCM: pcm}); err != nil {
+				return fmt.Errorf("retain channel %d audio: %w", channel, err)
+			}
+		}
 		if isActive && !i.active[n] {
 			i.nextRecordID++
 			if i.nextRecordID < 1 {
@@ -207,8 +234,11 @@ func (i *FRSDMAIngestor) flush(count int) {
 		binary.LittleEndian.PutUint16(mix[sample*2:], uint16(int16(sum)))
 	}
 	i.seq++
-	_ = i.hub.AddFrame(Frame{Seq: i.seq, Time: stamp, Row: row})
+	if i.publishActivity {
+		_ = i.hub.AddFrame(Frame{Seq: i.seq, Time: stamp, Row: row})
+	}
 	_ = i.hub.AddAudio(Chunk{Seq: i.seq, PCM: mix})
+	return nil
 }
 
 // audioRMSGate is the userspace fallback for the FPGA's currently-open RF

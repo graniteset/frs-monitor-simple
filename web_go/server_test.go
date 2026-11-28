@@ -1,13 +1,17 @@
 package main
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -81,7 +85,7 @@ func TestTokenProtectionAndDashboardSubstitution(t *testing.T) {
 	if w.Code != 200 {
 		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
 	}
-	for _, want := range []string{"const TOKEN='test-token'", "CENTER=465125000", "RATE=8000000", "AUDIO_RATE=12500", "ARCHIVED=true", "width=device-width"} {
+	for _, want := range []string{"const TOKEN='test-token'", "CENTER=465125000", "RATE=8000000", "AUDIO_RATE=12500", "ARCHIVED=true", "ALIGNMENT_APPROXIMATE=false", "width=device-width", "audio_available", "Audio unavailable (not retained or expired)", "Audio/spectrum alignment is approximate"} {
 		if !strings.Contains(w.Body.String(), want) {
 			t.Errorf("page missing %q", want)
 		}
@@ -108,6 +112,9 @@ func TestUpdatesHistoryAndLiveJSONShapes(t *testing.T) {
 	}
 	if len(updates.Frames) != 2 || len(updates.Records) != 1 || updates.Timeline.Live {
 		t.Fatalf("unexpected updates %#v", updates)
+	}
+	if updates.Records[0]["audio_available"] != false {
+		t.Fatalf("invalid WAV path was incorrectly advertised as playable: %#v", updates.Records[0])
 	}
 	encoded, ok := updates.Frames[0][2].(string)
 	if !ok {
@@ -195,6 +202,8 @@ func TestWAVOffsetRendering(t *testing.T) {
 	end := 100.04
 	h.mu.Lock()
 	h.records[0].Path = path
+	h.records[0].audioWAVBacked = true
+	h.records[0].AudioAvailable = true
 	h.mu.Unlock()
 	w := request(t, s.Handler(), "GET", "/api/recording?id=9&offset=0.00008&token=test-token")
 	if w.Code != 200 || w.Header().Get("Content-Type") != "audio/wav" {
@@ -208,8 +217,137 @@ func TestWAVOffsetRendering(t *testing.T) {
 	if err := h2.AddRecord(Record{ID: 10, Channel: 3, Frequency: 462612500, Start: 100, End: &end, Path: path}); err != nil {
 		t.Fatal(err)
 	}
+	if rec, ok := h2.FindRecord(10); !ok || !rec.AudioAvailable {
+		t.Fatalf("valid fixture WAV was not marked playable: %#v, found=%v", rec, ok)
+	}
 	rendered := s.renderPCM(3, 100, 4, h2.Snapshot().AudioRate, h2.ChannelRecords(3))
 	if string(rendered) != string(pcm) {
 		t.Fatalf("channel render=%v want=%v", rendered, pcm)
+	}
+}
+
+type countingReaderAt struct {
+	r io.ReaderAt
+	n int64
+}
+
+func (c *countingReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	n, err := c.r.ReadAt(p, off)
+	c.n += int64(n)
+	return n, err
+}
+
+func TestWAVRangeReadOnSparseLargeFileIsBounded(t *testing.T) {
+	const dataBytes = int64(128 << 20)
+	path := filepath.Join(t.TempDir(), "large-sparse.wav")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteAt(wavHeader(uint32(dataBytes), 12500), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(44 + dataBytes); err != nil {
+		t.Fatal(err)
+	}
+	const firstFrame = dataBytes / 4 // A range well away from the WAV header.
+	pcm := []byte{11, 0, 22, 0, 33, 0, 44, 0}
+	if _, err := f.WriteAt(pcm, 44+firstFrame*2); err != nil {
+		t.Fatal(err)
+	}
+	reader := &countingReaderAt{r: f}
+	info, err := inspectWAV(reader, 44+dataBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := readWAVRangeAt(reader, info, firstFrame, 4)
+	if err != nil || !bytes.Equal(data, pcm) {
+		t.Fatalf("range read=%v err=%v want=%v", data, err, pcm)
+	}
+	if reader.n > 128 {
+		t.Fatalf("read %d bytes from a %d MiB WAV to fetch 8 PCM bytes; expected bounded header+range I/O", reader.n, dataBytes>>20)
+	}
+}
+
+func TestWAVRejectsInvalidRIFFAndOddDataAlignment(t *testing.T) {
+	valid := wavBytes([]byte{1, 0, 2, 0}, 12500)
+	cases := map[string]func([]byte) []byte{
+		"RIFF extends past file": func(b []byte) []byte {
+			binary.LittleEndian.PutUint32(b[4:8], uint32(len(b)+100))
+			return b
+		},
+		"data chunk exceeds RIFF": func(b []byte) []byte {
+			binary.LittleEndian.PutUint32(b[40:44], 100)
+			return b
+		},
+		"odd sample byte count": func(b []byte) []byte {
+			b = append(b, 0, 0) // one trailing sample byte and RIFF pad byte
+			binary.LittleEndian.PutUint32(b[4:8], uint32(len(b)-8))
+			binary.LittleEndian.PutUint32(b[40:44], 5)
+			return b
+		},
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			b := mutate(append([]byte(nil), valid...))
+			if _, err := inspectWAV(bytes.NewReader(b), int64(len(b))); err == nil {
+				t.Fatal("malformed WAV was accepted")
+			}
+		})
+	}
+}
+
+type boundedWriteResponse struct {
+	header   http.Header
+	status   int
+	written  int64
+	maxWrite int
+}
+
+func (w *boundedWriteResponse) Header() http.Header    { return w.header }
+func (w *boundedWriteResponse) WriteHeader(status int) { w.status = status }
+func (w *boundedWriteResponse) Write(p []byte) (int, error) {
+	if len(p) > w.maxWrite {
+		return 0, fmt.Errorf("single response write of %d bytes exceeds bound %d", len(p), w.maxWrite)
+	}
+	w.written += int64(len(p))
+	return len(p), nil
+}
+
+func TestRecordingEndpointStreamsLargeWAVInBoundedWrites(t *testing.T) {
+	const dataBytes = int64(8 << 20)
+	path := filepath.Join(t.TempDir(), "large-sparse.wav")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt(wavHeader(uint32(dataBytes), 12500), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(44 + dataBytes); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	h := NewHub()
+	defer h.Close()
+	end := 100 + float64(dataBytes/2)/12500
+	if err := h.AddRecord(Record{ID: 1, Channel: 1, Frequency: 462562500, Start: 100, End: &end, Path: path}); err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewServer(h, "stream-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := &boundedWriteResponse{header: make(http.Header), maxWrite: 64 << 10}
+	req := httptest.NewRequest(http.MethodGet, "/api/recording?id=1&token=stream-test", nil)
+	s.Handler().ServeHTTP(w, req)
+	if w.status != http.StatusOK || w.written != 44+dataBytes {
+		t.Fatalf("stream status=%d bytes=%d want=%d", w.status, w.written, 44+dataBytes)
+	}
+	if got := w.header.Get("Content-Length"); got != strconv.FormatInt(44+dataBytes, 10) {
+		t.Fatalf("Content-Length=%q want=%d", got, 44+dataBytes)
 	}
 }

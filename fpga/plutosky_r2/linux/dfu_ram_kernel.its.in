@@ -1,0 +1,51 @@
+/* One-time U-Boot DFU-to-RAM Linux boot; intentionally contains no FPGA image. */
+/dts-v1/;
+
+/ {
+	description = "PlutoSky RAM-only Linux test (stock FPGA left unchanged)";
+	magic = "ITB PlutoSDR (ADALM-PLUTO)";
+	#address-cells = <1>;
+
+	images {
+		linux-kernel {
+			description = "Source-built ARM Linux zImage";
+			data = /incbin/("@@KERNEL_ZIMAGE@@");
+			type = "kernel";
+			arch = "arm";
+			os = "linux";
+			compression = "none";
+			load = <0x00008000>;
+			entry = <0x00008000>;
+			hash { algo = "sha256"; };
+		};
+
+		fdt {
+			description = "Backed-up stock PlutoSky Rev.C device tree";
+			data = /incbin/("@@STOCK_DTB@@");
+			type = "flat_dt";
+			arch = "arm";
+			compression = "none";
+			hash { algo = "sha256"; };
+		};
+
+		ramdisk {
+			description = "Backed-up stock Pluto ramdisk payload";
+			data = /incbin/("@@RAMDISK_GZIP@@");
+			type = "ramdisk";
+			arch = "arm";
+			os = "linux";
+			compression = "gzip";
+			hash { algo = "sha256"; };
+		};
+	};
+
+	configurations {
+		default = "config@1";
+		config@1 {
+			description = "Kernel-only RAM test; no FPGA image is in this FIT";
+			kernel = "linux-kernel";
+			fdt = "fdt";
+			ramdisk = "ramdisk";
+		};
+	};
+};

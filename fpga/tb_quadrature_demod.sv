@@ -18,6 +18,8 @@ module tb_quadrature_demod;
     integer error_value;
     integer max_error = 0;
     integer timeout_cycles = 0;
+    reg signed [15:0] held_previous_i;
+    reg signed [15:0] held_previous_q;
     reg [31:0] input_mem [0:SAMPLE_COUNT-1];
     reg [31:0] expected_mem [0:SAMPLE_COUNT-1];
 
@@ -72,6 +74,37 @@ module tb_quadrature_demod;
         if (input_index != SAMPLE_COUNT || output_index != SAMPLE_COUNT)
             $fatal(1, "FM stream count mismatch: input %0d output %0d", input_index, output_index);
         $display("PASS: iterative FM discriminator matches GNU Radio (max error %0d LSB)", max_error);
+
+        // The multiplier operand history now has a synchronous reset so it
+        // can map into DSP48 input registers. Verify it holds its old value
+        // between edges, clears to zero on a clock while reset is low, and
+        // reproduces the golden stream after reset/release.
+        @(negedge clk);
+        held_previous_i = dut.previous_i;
+        held_previous_q = dut.previous_q;
+        if (held_previous_i == 0 && held_previous_q == 0)
+            $fatal(1, "reset replay test did not seed nonzero previous-IQ history");
+        resetn = 1'b0;
+        #0.1;
+        if (dut.previous_i !== held_previous_i || dut.previous_q !== held_previous_q)
+            $fatal(1, "synchronous IQ history reset changed operands between clock edges");
+        @(posedge clk);
+        #0.1;
+        if (dut.previous_i !== 16'sd0 || dut.previous_q !== 16'sd0)
+            $fatal(1, "synchronous IQ history reset did not clear operands on a clock edge");
+        input_index = 0;
+        output_index = 0;
+        timeout_cycles = 0;
+        @(negedge clk);
+        #0.1 resetn = 1'b1;
+        while (output_index < SAMPLE_COUNT && timeout_cycles < 100_000) begin
+            @(posedge clk);
+            timeout_cycles = timeout_cycles + 1;
+        end
+        if (input_index != SAMPLE_COUNT || output_index != SAMPLE_COUNT)
+            $fatal(1, "post-reset FM stream count mismatch: input %0d output %0d",
+                   input_index, output_index);
+        $display("PASS: synchronous IQ-history clear and reset/release replay match GNU Radio");
         $finish;
     end
 endmodule

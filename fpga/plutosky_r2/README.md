@@ -98,58 +98,71 @@ as 100 MHz, while the top-level XDC constrains external `rx_clk_in_p` to
 4.000 ns (250 MHz). Treat that mismatch as unresolved vendor-project
 configuration, not proof of the runtime I/Q rate.
 
-## Safe next integration steps
+## Board integration status
 
-1. Reconcile the inherited board constraints and pin map in a disposable
-   vendor-project copy, then record the exact `axi_ad9361` parameters, runtime
-   `adc_valid` cadence, and FIFO/cpack parameters. The configured ADC data
-   signedness/format is source-verified above; hardware capture remains.
-2. Use an isolated wrapper in parallel with the existing RX-to-DMA path. Add
-   the deterministic IQ test source as the first stream source; select it
-   without interrupting the AD9363 capture/DMA path. Validate source pacing,
-   reset, and expected output against the portable RTL tests.
-3. Before connecting radio samples, prove the full core accepts the configured
-   real sample cadence without `s_ready` stalls or DDC/PFB overrun. The
-   AD9363 stream cannot be backpressured. If stalls are possible, design and
-   verify a FIFO plus an explicit overflow counter/status path; do not wire
-   `s_ready` back to the ADC or silently discard samples.
-4. Only after that, integrate an AXI-Lite threshold/control register and
-   an audio output path (DMA or bounded FIFO to PS). Neither is present in the
-   current `frs_receive_core` boundary.
-5. Run full vendor synthesis/implementation, inspect utilization and timing,
-   then program hardware for incremental capture tests.
+The portable `frs_receive_core` remains separately testable; the board wrapper
+and the disposable PlutoSky block-design integration now exist in
+`frs_ad9361_dma_bridge.sv` and `build_frs_dma_image.tcl`. The integration
+preserves the original AD9363 raw-IQ DMA and adds an independent FRS-audio DMA,
+CDC buffering, build-time live/synthetic selection, and sticky error status.
+The Linux overlay/driver and Go consumers use separate `cf-ad9361-lpc` raw-IQ
+and `frs-audio/data0` packed-audio endpoints.
 
-The core's serialized output is 21 bits (`{channel[4:0], signed_audio[15:0}`)
-at `m_audio_valid` / `m_audio_ready`. A production stream needs a documented
-packing/clocking contract for the ARM-side DMA consumer. This integration
-milestone deliberately does not invent that contract or alter the vendor BD.
+The current RX-only DT overlay pins RX clock/data delay to 0/4 and sets
+`adi,digital-interface-tune-skip-mode = <2>` (`SKIP_ALL`). This is an
+unvalidated timing experiment, not a hardware default. Its XDC uses 3..5 LSB
+as a provisional sensitivity interval around data-minus-clock=4. An Oct 2,
+2026 local, uncommitted live-RX route reported WNS `+0.913 ns`, WHS
+`+0.029 ns`, and TNS/THS `0` with zero failing endpoints. It still fails the
+strict project gate because WHS is below the required `+0.150 ns` margin and
+the methodology report has unresolved TIMING-54 and other findings. The local
+reports/checkpoint are not bound to a clean commit/run-evidence manifest and
+are diagnostic only, not accepted/deployable evidence. Do not apply the overlay
+as a hardware default unless a provenance-bound route passes and board PRBS,
+radio-register readback, and real-IQ checks validate the setting.
 
-## Added integration seam
+The remaining gate is a valid complete routed image. No accepted/deployable
+route artifact or bitstream exists for the current candidate, and synthetic
+and live DSP have not yet been tested through the custom FPGA/DMA/web path on
+hardware. Do not load or package an older positive-slack checkpoint as a
+substitute; it predates the current route inputs/constraints and is not the
+accepted candidate. See
+[`FPGA_BOARD_E2E_PLAN.md`](../../FPGA_BOARD_E2E_PLAN.md) for the dated evidence
+and next gates.
 
-`frs_plutosky_r2_stream.sv` (legacy module name) wraps the existing IQ test source, a source mux,
-and `frs_receive_core`. It accepts a *buffered/elastic* signed-12-bit radio
+The core's serialized output is 21 bits (`{channel[4:0], signed_audio[15:0]}`)
+at `m_audio_valid` / `m_audio_ready`; the board bridge packs two tagged records
+per 64-bit word for the dedicated FRS DMA. The raw-IQ path remains a separate
+stock-compatible capture interface.
+
+## Portable stream harness
+
+`frs_plutosky_r2_stream.sv` (legacy module name) is a board-independent
+simulation harness that wraps the IQ test source, a source mux, and
+`frs_receive_core`. It accepts a *buffered/elastic* signed-12-bit radio
 stream, normalizes both radio IQ and the Q1.15 test source to one Q1.15 mux
-format, then converts back to the core's signed-12-bit input domain. It is not
-connected to the AD9361 or the BD and contains no FIFO. Never connect its
-`radio_ready` directly to AD9361: it is the backpressure input for a future
-FIFO/adapter only. The quick Icarus self-check uses a stub core to isolate the
-wrapper contract; it checks mapping, output tagging, mux hold, and downstream
-stall behavior, not DSP correctness.
+format, then converts back to the core's signed-12-bit input domain. This
+harness is not the board wrapper and has no FIFO. Never connect its
+`radio_ready` directly to AD9361: it is intended for a buffered test source.
+Its quick Icarus self-check uses a stub core to isolate the wrapper contract;
+the full DSP is exercised by the other RTL benches.
 
-Source `add_frs_sources.tcl` from the vendor CLG400 project to add
-the wrapper, RTL, and coefficient memories to `sources_1`. It intentionally
-does not change the block design or existing RX/DMA path. When placing the
-wrapper as a module reference, set its parameters `DDC_TAPS`, `NCO_TAPS`,
-`BAND1_MAP`, `BAND2_MAP`, `PFB_TAPS`, and `AUDIO_TAPS` to absolute paths to the
-matching files under this checkout. This is necessary because Vivado runs
-synthesis from a generated run directory; merely adding a `.memh` file to the
-project does not rewrite the relative strings passed to `$readmemh`.
+`add_frs_sources.tcl` adds the portable RTL and coefficients to a disposable
+vendor CLG400 project. The board-level `build_frs_dma_image.tcl` then creates
+the wrapper/BD connections and resolves coefficient paths. It does not modify
+the staged vendor project in place. The actual vendor XPR, legacy CLG400
+archive, and generated ADI IP catalog remain external, hash-checked CI inputs;
+they are not redistributed in this repository. See `VIVADO_CI.md` for their
+provisioning and provenance requirements.
 
 ## Automated Vivado OOC checks
 
 `.github/workflows/vivado-ooc.yml` is deliberately **manual-only**. Start it
 from **Actions → Vivado OOC synthesis → Run workflow**, selecting the reviewed
-repository branch/commit from the branch picker. It uploads the Vivado log,
+protected repository branch from the branch picker, then type the full commit
+SHA shown for that revision into `confirm_sha`. The job rejects unprotected
+branches and any SHA that does not exactly match the selected commit. It
+uploads the Vivado log,
 journal, any timing/utilization reports produced, and checkpoint as a 30-day
 artifact, even when synthesis fails. A negative worst setup slack fails the
 job after reports are summarized; the artifact upload still runs. This is
@@ -267,16 +280,19 @@ does not load an FPGA image, enable TX, reboot, or touch the SD card):
 ```sh
 ci/with_ad936x_frs_rx_profile.sh --uri usb: --apply -- \
   ./web_go/frs-web-armv7 -listen 0.0.0.0:8765 -source frs-iio \
-  -iio-uri usb: -iio-device cf-ad9361-lpc \
-  -iio-elements voltage0,voltage1,voltage2,voltage3
+  -iio-uri usb: -iio-device frs-audio -iio-elements data0
 ```
 
-On the stock image, `cf-ad9361-lpc` is ordinary IQ and must not be passed to
-the FRS audio decoder. Use this profile only after the custom FRS image is
-loaded and its IIO/packed-audio ABI is independently confirmed. The script's
-tests use a mock `iio_attr` executable; they verify read-only default behavior,
-the exact temporary write/restore order, untouched gain controls, and
-restoration on a command failure. Run them with
+That command is only for decoded FRS audio on the custom image. To view the
+independent raw-IQ FFT waterfall on a stock image, use `-source iq-iio` with
+`-iq-device cf-ad9361-lpc -iq-elements voltage0,voltage1`. To show the raw-IQ
+waterfall and custom FRS audio together, use `-source frs-dual-iio`, selecting
+`frs-audio/data0` for audio and `cf-ad9361-lpc` for IQ. Never pass the raw-IQ
+device to the packed-audio decoder. The FRS audio commands require the custom
+image and driver to expose `frs-audio/data0`; verify that ABI before use. The
+profile helper's tests use a mock `iio_attr` executable; they verify read-only
+default behavior, exact temporary write/restore order, untouched gain
+controls, and restoration on command failure. Run them with
 `python3 -m unittest ci.test_ad936x_frs_rx_profile`.
 
 Use these gates to turn this into actual HIL CI, in order:
@@ -285,12 +301,16 @@ Use these gates to turn this into actual HIL CI, in order:
    boot switches, identify which serial port is console and capture an
    ordinary boot log, inspect the mounted SD read-only, and document a known
    recovery path. Never write, reformat, or repartition that SD card in CI.
-2. **Build/package (no device):** an experimental board-integrated FRS
-   candidate now synthesizes and generates a bitstream, but it is not timing
-   closed or board validated. Produce any next FPGA image and required boot
-   metadata from the reviewed vendor project. Record source commit,
-   tool/version, board part, file sizes, and SHA-256 hashes; reject missing or
-   unexpected files.
+2. **Build/package (no device):** the latest local uncommitted live-RX route
+   reports WNS `+0.913 ns`, WHS `+0.029 ns`, TNS/THS `0`, and zero failing
+   endpoints. It is rejected by the strict timing/methodology gate because
+   WHS is below the required `+0.150 ns` margin and TIMING-54/other
+   methodology findings remain. This is not a provenance-bound accepted route
+   artifact or deployable bitstream. No synthetic-profile route has passed the
+   current gate. Resolve the timing findings at source, then route both
+   profiles and record source commit, tool/version, board part, file sizes,
+   and SHA-256 hashes. Do not package or load an older checkpoint as if it
+   were the current candidate.
 3. **Verify package and identity:** compare hashes on runner and target,
    verify target identity and firmware/version over a read-only channel, and
    confirm endpoint/transport plus tested rollback before any update.
@@ -319,18 +339,25 @@ unreviewed public-fork code.
 
 ## Experimental FRS-to-DMA candidate
 
-`build_frs_dma_image.tcl` creates a separate disposable CLG400 project
-variant connecting AD9361 12-bit RX samples through an async FIFO and the
-22-channel FRS core, then replacing the existing ADC packer as producer for
-the existing receive DMA. It does not change the vendor project or SD image.
-DMA words hold two tagged `{channel[4:0], audio_q1_15[15:0]}` records, with the
-record count in bits `[63:62]`. Existing Linux clients that assume raw IQ need
-a matching decoder before the web app can consume these records.
+`build_frs_dma_image.tcl` creates a disposable CLG400 project variant with two
+independent receive paths. The original AD9361 12-bit RX → ADC packer → raw-IQ
+DMA remains intact on HP1; a tap of those samples feeds the async FIFO and the
+22-channel FRS core, whose tagged audio records go to a new DMA on HP0 at
+`0x7c440000`. This is necessary to preserve raw-IQ capture while also
+providing decoded audio. It does not change the vendor project or SD image.
+The audio DMA words hold two tagged `{channel[4:0], audio_q1_15[15:0]}` records,
+with the record count in bits `[63:62]`. Linux exposes the separate
+`frs-audio/data0` protocol endpoint; the stock `cf-ad9361-lpc` IIO device
+continues to mean raw IQ. Do not use the superseded one-DMA
+`graniteset,frs-packed-audio-v1` patch or route audio through the stock IQ
+device.
 
 Build from the repository root with `FRS_VENDOR_XPR` pointing to a disposable
 `work/.../frs_clg400_probe.xpr`, `FRS_ADI_IP_REPO` pointing to the staged ADI
-IP catalog, and `FRS_TEST_MODE=0` for live RX or `1` for synthetic IQ. The
-synthetic profile is deterministic 6.4 MS/s complex FM centered on FRS channel
+IP catalog, and `FRS_TEST_MODE=0` for live RX or `1` for synthetic IQ on the
+FRS-processing branch. In either profile, the separate stock IQ DMA remains
+connected to the physical AD9361 receive path. The synthetic profile is
+deterministic 6.4 MS/s complex FM centered on FRS channel
 4 (462.6375 MHz, i.e. -2.4875 MHz from the assumed 465.125 MHz LO), with a
 1 kHz message, +/-1 kHz peak deviation, and 50 ms on / 500 ms off bursts. It is a
 build-time choice, not a runtime switch; a separate volatile FPGA load is
@@ -346,20 +373,40 @@ FRS_ADI_IP_REPO="$PWD/work/.../library" FRS_TEST_MODE=0 \
   -source fpga/plutosky_r2/build_frs_dma_image.tcl
 ```
 
-The older synthetic bridge smoke test used an unmodulated 50 kHz tone and only
-checked that the output framing and channel tags were legal. The replacement
-FM test is end-to-end at RTL simulation, but still is not a hardware or
-analog-front-end validation. The current experimental live-RX candidate is in
-`work/frs_clg400_image_1790667714_743788/`. Vivado synthesized, routed, and
-generated its bitstream. The new synthetic bridge smoke test passed and
-validated 341 packed DMA words with legal channel tags and no overrun flags.
-However, this is not yet suitable for normal radio operation: the routed
-report still has -3.406 ns hold slack on the provisional AD9363 RX I/O timing
-model. The 100 MHz FRS clock group has +0.630 ns setup and +0.052 ns hold
-slack. RX timing assumptions need board-specific validation, and live AD9363
-sample formatting/rate still need confirmation. Do not treat this as
-timing-closed or board-validated. `reimplement_frs_candidate.tcl` reruns
-place/route/bitgen after constraint edits without repeating synthesis.
+The synthetic and live candidates are separate build-time profiles, not a
+runtime selector. The latest local uncommitted live-RX route reports WNS
+`+0.913 ns`, WHS `+0.029 ns`, TNS/THS `0`, and zero failing endpoints. It is
+rejected by the strict gate because hold margin is below `+0.150 ns` and
+methodology findings remain. This local evidence is not a provenance-bound
+accepted route artifact or a deployable bitstream, and a synthetic profile
+has not passed the current gate. Earlier positive-slack reports/checkpoints
+refer to superseded candidates and are not deployment evidence. Do not package
+or load them. Even a future route-gate pass will use provisional AD9363 I/O
+timing assumptions and still require board validation.
+Neither synthetic nor real custom FPGA/DMA data has been tested through the
+on-board web app.
+
+The build now adds a `proc_sys_reset` synchronized to the AD9363 `l_clk` for
+ADC-domain reset release, and drives the PS clock reset blocks' `dcm_locked`
+inputs high because the PS-generated FCLK has no external MMCM lock signal.
+The previous direct FCLK-domain reset connection to the ADC domain is gone.
+Full RTL/Go tests pass, including DMA-word-to-Go-HTTP ingestion. On the board,
+the stock AD9363 IIO endpoint has now returned a bounded 256-frame, 2,048-byte
+capture with `le:S12/16>>0` channel formats, and the static ARMv7 Go dashboard
+has run from volatile `/tmp` in synthetic mode with its HTTP/audio APIs
+responding. Neither test used the custom FPGA image. USB networking and serial
+are reachable again. A complete ADI Linux 5.15.0 baseline, pinned through the
+official Pluto v0.38 release, builds the patched driver and overlay in a
+disposable tree with the compatible ARM hard-float GCC and only the intentional
+`CONFIG_FRS_AUDIO_IIO=y` config delta. The older LLVM experiment is not
+deployable. Captured real IQ → simulated RTL → Go web API tests pass; the
+custom FPGA/DMA/web chain has not been exercised on the board. The latest
+local uncommitted live-RX route reports WNS `+0.913 ns`, WHS `+0.029 ns`, and
+TNS/THS `0`, but fails the strict gate because it misses the `+0.150 ns` hold
+margin and has unresolved methodology findings. No provenance-bound accepted
+route artifact or deployable bitstream exists, and synthetic/real on-board DSP
+web tests remain outstanding. `reimplement_frs_candidate.tcl` remains useful
+for later place/route-only experiments on a disposable project.
 
 Keep the runner interactive and offline between approved runs. Dispatch the
 workflow from a reviewed branch; start the runner with `./run.sh` for the

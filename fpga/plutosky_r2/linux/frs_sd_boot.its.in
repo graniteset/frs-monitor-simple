@@ -1,0 +1,61 @@
+/* Development-only SD boot: program the FRS FPGA before Linux probes IIO. */
+/dts-v1/;
+
+/ {
+	description = "FRS Zynq-7020 development boot (FPGA + kernel + DTB + initramfs)";
+	#address-cells = <1>;
+
+	images {
+		frs-fpga {
+			description = "Routed PlutoSky R2 live-RX FRS bitstream";
+			data = /incbin/("@@FPGA_BIT@@");
+			type = "fpga";
+			arch = "arm";
+			compression = "none";
+			compatible = "u-boot,fpga-legacy";
+			hash-1 { algo = "sha256"; };
+		};
+
+		frs-kernel {
+			description = "ADI Linux 5.15 ARM zImage with FRS IIO ABI patch";
+			data = /incbin/("@@KERNEL_ZIMAGE@@");
+			type = "kernel";
+			arch = "arm";
+			os = "linux";
+			compression = "none";
+			load = <0x00008000>;
+			entry = <0x00008000>;
+			hash-1 { algo = "sha256"; };
+		};
+
+		frs-fdt {
+			description = "FRS RX-only device tree for PlutoSDR Rev.C Z7020";
+			data = /incbin/("@@FRS_DTB@@");
+			type = "flat_dt";
+			arch = "arm";
+			compression = "none";
+			hash-1 { algo = "sha256"; };
+		};
+
+		frs-ramdisk {
+			description = "Stock Pluto initramfs, retained as the userspace baseline";
+			data = /incbin/("@@RAMDISK_GZIP@@");
+			type = "ramdisk";
+			arch = "arm";
+			os = "linux";
+			compression = "gzip";
+			hash-1 { algo = "sha256"; };
+		};
+	};
+
+	configurations {
+		default = "config-0";
+		config-0 {
+			description = "FRS FPGA is programmed by U-Boot before Linux starts";
+			kernel = "frs-kernel";
+			fdt = "frs-fdt";
+			ramdisk = "frs-ramdisk";
+			fpga = "frs-fpga";
+		};
+	};
+};

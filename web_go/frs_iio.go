@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -63,6 +64,35 @@ func (c IIOConfig) args() ([]string, error) {
 // Cancellation sends SIGINT first (matching the tool's normal Ctrl-C cleanup),
 // then kills the process after a bounded grace period.
 func RunFRSIIO(ctx context.Context, cfg IIOConfig, h *Hub) error {
+	return runIIOCapture(ctx, cfg, "FRS audio", func(r io.Reader) error {
+		return NewFRSDMAIngestor(h).Ingest(r)
+	})
+}
+
+// RunRawIQIIO reads the stock cf-ad9361-lpc IIO scan as contiguous signed
+// 16-bit little-endian I,Q pairs and feeds the real-spectrum waterfall.
+func RunRawIQIIO(ctx context.Context, cfg IIOConfig, ingestor *IQWaterfallIngestor) error {
+	return RunRawIQIIOWithCapture(ctx, cfg, ingestor, nil)
+}
+
+// RunRawIQIIOWithCapture computes the waterfall from the complete live stream
+// while teeing a bounded prefix to disk when capture is configured.
+func RunRawIQIIOWithCapture(ctx context.Context, cfg IIOConfig, ingestor *IQWaterfallIngestor, capture *RawIQCapture) (runErr error) {
+	if ingestor == nil {
+		return errors.New("IQ waterfall ingestor is required")
+	}
+	if capture != nil {
+		defer func() { runErr = errors.Join(runErr, capture.Close()) }()
+	}
+	return runIIOCapture(ctx, cfg, "raw-IQ", func(r io.Reader) error {
+		if capture != nil {
+			r = io.TeeReader(r, capture)
+		}
+		return ingestor.Ingest(r)
+	})
+}
+
+func runIIOCapture(ctx context.Context, cfg IIOConfig, streamName string, ingest func(io.Reader) error) error {
 	args, err := cfg.args()
 	if err != nil {
 		return err
@@ -89,7 +119,7 @@ func RunFRSIIO(ctx context.Context, cfg IIOConfig, h *Hub) error {
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start iio_readdev: %w", err)
 	}
-	ingestErr := NewFRSDMAIngestor(h).Ingest(stdout)
+	ingestErr := ingest(stdout)
 	if ingestErr != nil {
 		cancelChild()
 	}
@@ -98,12 +128,12 @@ func RunFRSIIO(ctx context.Context, cfg IIOConfig, h *Hub) error {
 		return nil
 	}
 	if ingestErr != nil {
-		return fmt.Errorf("decode iio_readdev capture: %w (stderr: %s)", ingestErr, strings.TrimSpace(stderr.String()))
+		return fmt.Errorf("decode %s iio_readdev capture: %w (stderr: %s)", streamName, ingestErr, strings.TrimSpace(stderr.String()))
 	}
 	if waitErr != nil {
-		return fmt.Errorf("iio_readdev exited: %w (stderr: %s)", waitErr, strings.TrimSpace(stderr.String()))
+		return fmt.Errorf("%s iio_readdev exited: %w (stderr: %s)", streamName, waitErr, strings.TrimSpace(stderr.String()))
 	}
-	return errors.New("iio_readdev ended unexpectedly while continuous capture was requested")
+	return fmt.Errorf("%s iio_readdev ended unexpectedly while continuous capture was requested", streamName)
 }
 
 type tailBuffer struct {

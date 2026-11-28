@@ -12,6 +12,9 @@
 module frs_ad9361_dma_bridge #(
     parameter integer TEST_MODE = 0,
     parameter integer RX_FIFO_ADDR_WIDTH = 6,
+    // The board build selects the XPM block-memory FIFO. Portable RTL tests
+    // use the synthesizable fallback implementation by leaving this zero.
+    parameter integer RX_FIFO_USE_XPM = 0,
     parameter integer OFFSET_BINARY_INPUT = 0,
     parameter integer TEST_ON_SAMPLES = 320_000,
     parameter integer TEST_OFF_SAMPLES = 3_200_000,
@@ -57,7 +60,11 @@ module frs_ad9361_dma_bridge #(
     (* X_INTERFACE_IGNORE = "true" *) output wire pair_mismatch_seen,
     (* X_INTERFACE_IGNORE = "true" *) output wire band1_overrun,
     (* X_INTERFACE_IGNORE = "true" *) output wire band2_overrun,
-    (* X_INTERFACE_IGNORE = "true" *) output wire invalid_channel
+    (* X_INTERFACE_IGNORE = "true" *) output wire invalid_channel,
+    // Raw source-domain error events for the separate read-only AXI-Lite
+    // status peripheral. That peripheral sticky-latches each event before CDC.
+    (* X_INTERFACE_IGNORE = "true" *) output wire [1:0] status_adc_events,
+    (* X_INTERFACE_IGNORE = "true" *) output wire [3:0] status_dsp_events
 );
     wire signed [11:0] decoded_i;
     wire signed [11:0] decoded_q;
@@ -72,16 +79,17 @@ module frs_ad9361_dma_bridge #(
     reg dsp_reset_stage2;
     wire adc_domain_resetn = adc_reset_stage2;
     wire dsp_domain_resetn = dsp_reset_stage2;
-    wire core_aresetn = dsp_domain_resetn && capture_active;
-    reg capture_active_sync1;
-    reg capture_active_sync2;
+    reg core_aresetn;
+    reg dsp_capture_active;
+    (* ASYNC_REG = "TRUE" *) reg capture_active_sync1;
+    (* ASYNC_REG = "TRUE" *) reg capture_active_sync2;
     wire [23:0] sample_fifo_head;
     wire sample_fifo_empty;
     wire sample_fifo_full;
     wire sample_fifo_wr_overflow;
     wire radio_source_ready;
     wire sample_pop = !sample_fifo_empty &&
-                      ((TEST_MODE != 0) || !capture_active || radio_source_ready);
+                      ((TEST_MODE != 0) || !dsp_capture_active || radio_source_ready);
     wire sample_push = (TEST_MODE == 0) && decoded_valid && capture_active_sync2;
 
     always @(posedge adc_clk or negedge adc_resetn) begin
@@ -97,9 +105,18 @@ module frs_ad9361_dma_bridge #(
         if (!dsp_resetn) begin
             dsp_reset_stage1 <= 1'b0;
             dsp_reset_stage2 <= 1'b0;
+            dsp_capture_active <= 1'b0;
+            core_aresetn <= 1'b0;
         end else begin
             dsp_reset_stage1 <= 1'b1;
             dsp_reset_stage2 <= dsp_reset_stage1;
+            // fifo_wr_xfer_req is a descriptor-level control, not an
+            // asynchronous reset. Sample it in the DSP clock domain and use
+            // the registered core reset output to clear the DSP pipeline on
+            // descriptor start/stop without a combinational high-fanout reset
+            // path from the DMAC interface.
+            dsp_capture_active <= capture_active;
+            core_aresetn <= dsp_domain_resetn && dsp_capture_active;
         end
     end
 
@@ -126,14 +143,19 @@ module frs_ad9361_dma_bridge #(
         .drop_event(input_drop)
     );
 
-    always @(posedge adc_clk or negedge adc_resetn) begin
-        if (!adc_resetn)
+    // Keep every ADC-domain state element on the local reset, whose assertion
+    // is asynchronous but whose release is synchronized to adc_clk above.
+    always @(posedge adc_clk or negedge adc_domain_resetn) begin
+        if (!adc_domain_resetn)
             pair_mismatch_sticky <= 1'b0;
         else if (pair_mismatch)
             pair_mismatch_sticky <= 1'b1;
     end
 
-    frs_async_fifo #(.WIDTH(24), .ADDR_WIDTH(RX_FIFO_ADDR_WIDTH)) rx_fifo (
+    frs_async_fifo #(
+        .WIDTH(24), .ADDR_WIDTH(RX_FIFO_ADDR_WIDTH),
+        .USE_XPM_FIFO(RX_FIFO_USE_XPM)
+    ) rx_fifo (
         .wr_clk(adc_clk), .wr_resetn(adc_domain_resetn), .wr_en(sample_push),
         .din({decoded_i, decoded_q}), .full(sample_fifo_full),
         .wr_overflow(sample_fifo_wr_overflow),
@@ -235,7 +257,7 @@ module frs_ad9361_dma_bridge #(
             fifo_wr_en <= 1'b0;
             fifo_wr_din <= 64'b0;
             status_overflow_seen <= 1'b0;
-        end else if (!capture_active) begin
+        end else if (!dsp_capture_active) begin
             have_first_record <= 1'b0;
             first_record <= 21'b0;
             packed_word_valid <= 1'b0;
@@ -284,4 +306,9 @@ module frs_ad9361_dma_bridge #(
 
     assign fifo_wr_sync = 1'b1;
     assign pair_mismatch_seen = pair_mismatch_sticky;
+    assign status_adc_events = {pair_mismatch, rx_fifo_overrun};
+    // Bit ordering in frs_status_axi_lite: event 0=DMAC fifo overflow,
+    // 1=band 1, 2=band 2, 3=invalid channel.
+    assign status_dsp_events = {invalid_channel, band2_overrun,
+                                band1_overrun, fifo_wr_overflow};
 endmodule

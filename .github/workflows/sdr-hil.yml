@@ -5,10 +5,24 @@ on:
   workflow_dispatch:
     inputs:
       probe_board:
-        description: Read-only USB SSH inventory of the booted Z7020/AD9363 board
+        description: Read-only board/IIO inventory over USB; does not start DMA capture
         type: boolean
         required: true
         default: false
+      capture_rx:
+        description: Also opt in to a bounded stock AD9363 RX/DMA capture (requires active serial monitoring)
+        type: boolean
+        required: true
+        default: false
+      confirm_board_access:
+        description: Explicitly authorize the protected self-hosted board inventory job
+        type: boolean
+        required: true
+        default: false
+      confirm_sha:
+        description: Type the full commit SHA for the protected default branch selected for this run
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -28,54 +42,77 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
+      - name: Fetch pinned PlutoSky-R2 ADI HDL sources for DMA BRAM collision check
+        uses: actions/checkout@v4
+        with:
+          repository: OpenSourceSDRLab/PlutoSky-R2
+          ref: a8a7a970b8261217aca77c1a31c400b9fb850259
+          path: work/vendor_plutosky_r2
+          persist-credentials: false
+
       - name: Install simulator
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y iverilog
 
       - name: Run FPGA regression and record log
+        id: fpga-tests
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p work/sdr-hil-preflight
           make fpga-test 2>&1 | tee work/sdr-hil-preflight/fpga-test.log
 
-      - name: Package reproducible DSP evidence (not bootable)
-        shell: bash
-        run: |
-          set -euo pipefail
-          bundle=work/sdr-hil-preflight/dsp-evidence
-          mkdir -p "$bundle"
-          # Preserve the exact portable RTL, coefficients, and fixed vectors
-          # needed to reproduce the DSP checks. This is not a bitstream or boot
-          # image and contains no device programming/reboot utility.
-          cp -a fpga "$bundle/"
-          find "$bundle" -type f -print0 | sort -z | xargs -0 sha256sum \
-            > work/sdr-hil-preflight/SHA256SUMS
-          tar -C work/sdr-hil-preflight -czf work/sdr-hil-preflight/dsp-evidence.tar.gz dsp-evidence
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.1'
+          cache: false
 
-      - name: Record non-deployable preflight manifest
-        if: always()
+      - name: Test Go server
+        id: go-tests
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p work/sdr-hil-preflight
-          cat > work/sdr-hil-preflight/manifest.txt <<EOF
-          SDR HIL preflight artifact (not a boot image and not deployable)
-          Repository: ${GITHUB_REPOSITORY}
-          Ref: ${GITHUB_REF}
-          Commit: $(git rev-parse HEAD 2>/dev/null || printf 'checkout unavailable')
-          Run ID: ${GITHUB_RUN_ID}
-          Hardware access: none
-          Boot transport: unconfirmed
-          SD card: inspection only; do not write or reformat
-          Debug serial: host reported FTDI ttyUSB0/ttyUSB1; console not yet captured
-          Device mutation job: hard-disabled; optional read-only inventory only
-          Reboot/deploy/programming: disabled
-          AD9363 intake: not yet validated on hardware
-          Synthetic-IQ-to-DSP on hardware: not yet validated
-          Package: portable DSP evidence only; explicitly not bootable
-          EOF
+          (cd web_go && go test ./...) 2>&1 | tee work/sdr-hil-preflight/go-test.log
+
+      - name: Vet Go server
+        id: go-vet
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd web_go && go vet ./...) 2>&1 | tee work/sdr-hil-preflight/go-vet.log
+
+      - name: Build candidate ARMv7 server binary
+        id: go-build
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$GITHUB_WORKSPACE/work/sdr-hil-preflight/armv7/frs-web-armv7"
+          mkdir -p "$(dirname "$out")"
+          make armv7-web FRS_WEB_ARMV7_OUT="$out"
+          go version -m "$out" | tee work/sdr-hil-preflight/armv7/go-build-info.txt
+          description=$(file "$out")
+          echo "$description"
+          [[ "$description" == *"ELF 32-bit"* && "$description" == *"ARM"* ]]
+
+      - name: Test HIL manifest fail-closed behavior
+        run: python3 -m unittest ci.test_sdr_hil_manifest
+
+      - name: Record non-deployable preflight manifest
+        if: always()
+        shell: bash
+        env:
+          FPGA_TEST_RESULT: ${{ steps.fpga-tests.outcome }}
+          GO_TEST_RESULT: ${{ steps.go-tests.outcome }}
+          GO_VET_RESULT: ${{ steps.go-vet.outcome }}
+          GO_BUILD_RESULT: ${{ steps.go-build.outcome }}
+        run: |
+          set -euo pipefail
+          python3 ci/create_sdr_hil_manifest.py \
+            --repo "$GITHUB_WORKSPACE" \
+            --output "$GITHUB_WORKSPACE/work/sdr-hil-preflight" \
+            --arm-binary "$GITHUB_WORKSPACE/work/sdr-hil-preflight/armv7/frs-web-armv7"
 
       - name: Upload preflight evidence
         if: always()
@@ -88,7 +125,13 @@ jobs:
 
   board-inventory:
     name: Read-only board and IIO inventory over USB SSH
-    if: ${{ inputs.probe_board == true }}
+    if: >-
+      ${{ inputs.probe_board == true &&
+          inputs.confirm_board_access == true &&
+          inputs.confirm_sha == github.sha &&
+          github.ref_protected == true &&
+          github.ref_type == 'branch' &&
+          github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
     needs: preflight
     runs-on: [self-hosted, Linux, X64, vivado]
     timeout-minutes: 5
@@ -99,10 +142,26 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
+      - name: Validate explicit protected-default-branch confirmation
+        env:
+          SDR_HIL_REF: ${{ github.ref }}
+          SDR_HIL_REF_TYPE: ${{ github.ref_type }}
+          SDR_HIL_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          SDR_HIL_REF_PROTECTED: ${{ github.ref_protected }}
+          SDR_HIL_SHA: ${{ github.sha }}
+          SDR_HIL_CONFIRM_SHA: ${{ inputs.confirm_sha }}
+          SDR_HIL_PROBE_BOARD: ${{ inputs.probe_board }}
+          SDR_HIL_CONFIRM_BOARD_ACCESS: ${{ inputs.confirm_board_access }}
+        run: python3 ci/validate_sdr_hil_dispatch.py
+
       - name: Probe booted board without changing it
         shell: bash
+        env:
+          SDR_HIL_CAPTURE_IQ: ${{ inputs.capture_rx && '1' || '0' }}
         run: |
           set -euo pipefail
+          # DMA capture is a separate explicit opt-in; monitor the serial
+          # console and do not run alongside another board client.
           bash ci/sdr-hil-inventory.sh work/sdr-hil-inventory
 
       - name: Summarize read-only board inventory
